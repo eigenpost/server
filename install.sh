@@ -1,0 +1,568 @@
+#!/bin/sh
+# Installs Imapio on one fresh Linux server: the mox mail server, the webmail and its database.
+# mox owns ports 80 and 443 itself, gets its certificates over ACME, and forwards the mail host's web
+# requests to the webmail on the loopback interface.
+#
+# Run as root. Answers come from flags or, on a terminal, from questions:
+#   sh install.sh --domain example.com --admin alice@example.com [--mail-host mail.example.com]
+#                 [--dir /opt/imapio] [--ip 192.0.2.10] [--public-ip 198.51.100.7] [--yes]
+#
+# Running it again upgrades: it pulls the versions this script pins and restarts, and keeps every file it
+# generated before, so mailboxes, mail, users and settings stay.
+#
+# For tests, these environment variables replace the real internet:
+#   IMAPIO_ACME_DIRECTORY   the certificate authority's ACME directory (default Let's Encrypt)
+#   IMAPIO_EXTRA_CA         a PEM file of extra certificate authorities mox trusts
+#   IMAPIO_WEBMAIL_IMAGE    the webmail image to run instead of the pinned one
+#   IMAPIO_PORT25_CHECK     host[:port] the outbound port 25 check connects to
+
+set -eu
+
+# The versions this bundle runs. Changing them here and re-running is the upgrade.
+MOX_IMAGE_PIN=r.xmox.nl/mox:v0.0.15
+WEBMAIL_IMAGE_PIN=ghcr.io/imapio/webmail:0.6.0
+POSTGRES_IMAGE_PIN=postgres:16.6-alpine
+
+# mox drops root after binding its ports; this numeric user owns its files. A number, so the host needs
+# no matching account.
+MOX_UID=50025
+
+ACME_DIRECTORY=${IMAPIO_ACME_DIRECTORY:-https://acme-v02.api.letsencrypt.org/directory}
+EXTRA_CA=${IMAPIO_EXTRA_CA:-}
+PORT25_CHECK=${IMAPIO_PORT25_CHECK:-gmail-smtp-in.l.google.com}
+
+DOMAIN=
+MAIL_HOST=
+ADMIN=
+DIR=/opt/imapio
+IPS=
+PUBLIC_IP=
+ASSUME_YES=
+
+T=$(printf '\t')
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+die() {
+	printf 'install: %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+Usage: install.sh [--domain example.com] [--admin alice@example.com] [--mail-host mail.example.com]
+                  [--dir /opt/imapio] [--ip ADDRESS[,ADDRESS]] [--public-ip ADDRESS] [--yes]
+
+  --domain      the first mail domain
+  --admin       the administrator's address in that domain; it becomes the first mailbox
+  --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
+  --dir         where everything is kept (default /opt/imapio)
+  --ip          the addresses mox listens on for the internet (default: this server's outgoing ones)
+  --public-ip   the public address, when the server sits behind a one-to-one NAT
+  --yes         never ask; fail when an answer is missing
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--domain) DOMAIN=${2:-}; shift 2 ;;
+	--admin) ADMIN=${2:-}; shift 2 ;;
+	--mail-host) MAIL_HOST=${2:-}; shift 2 ;;
+	--dir) DIR=${2:-}; shift 2 ;;
+	--ip) IPS=$(printf '%s' "${2:-}" | tr ',' ' '); shift 2 ;;
+	--public-ip) PUBLIC_IP=${2:-}; shift 2 ;;
+	--yes | -y) ASSUME_YES=1; shift ;;
+	-h | --help) usage; exit 0 ;;
+	*) usage >&2; die "unknown option: $1" ;;
+	esac
+done
+
+[ "$(id -u)" -eq 0 ] || die "run as root: mox binds ports 25, 80 and 443"
+
+SRC=$(cd "$(dirname "$0")" && pwd)
+[ -f "$SRC/compose.yaml" ] || die "compose.yaml must sit beside install.sh"
+
+# --- The container engine -------------------------------------------------------------------------
+
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+	ENGINE=docker
+elif command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+	ENGINE=podman
+else
+	die "no running Docker or Podman found; install one first"
+fi
+"$ENGINE" compose version >/dev/null 2>&1 || die "$ENGINE compose is not available; install the compose plugin"
+
+compose() {
+	"$ENGINE" compose --project-directory "$DIR" -f "$DIR/compose.yaml" --env-file "$DIR/.env" "$@"
+}
+
+# --- Answers --------------------------------------------------------------------------------------
+
+# A value already in the install's .env wins over a question: a re-run asks nothing.
+env_value() {
+	[ -f "$DIR/.env" ] || return 0
+	sed -n "s/^$1=//p" "$DIR/.env" | tail -n 1
+}
+
+[ -n "$DOMAIN" ] || DOMAIN=$(env_value IMAPIO_DOMAIN)
+[ -n "$MAIL_HOST" ] || MAIL_HOST=$(env_value IMAPIO_MAIL_HOST)
+[ -n "$ADMIN" ] || ADMIN=$(env_value IMAPIO_BOOTSTRAP_ADMIN_EMAIL)
+[ -n "$IPS" ] || IPS=$(env_value IMAPIO_IPS)
+[ -n "$PUBLIC_IP" ] || PUBLIC_IP=$(env_value IMAPIO_PUBLIC_IP)
+
+ask() {
+	# $1 the question, $2 a default; the answer is printed.
+	if [ -n "$ASSUME_YES" ] || ! [ -t 0 ]; then
+		[ -n "$2" ] || die "missing answer: $1 (pass it as a flag)"
+		printf '%s' "$2"
+		return
+	fi
+	if [ -n "$2" ]; then
+		printf '%s [%s]: ' "$1" "$2" >&2
+	else
+		printf '%s: ' "$1" >&2
+	fi
+	read -r answer
+	printf '%s' "${answer:-$2}"
+}
+
+[ -n "$DOMAIN" ] || DOMAIN=$(ask "Mail domain (example.com)" "")
+[ -n "$MAIL_HOST" ] || MAIL_HOST=$(ask "Mail server host name" "mail.$DOMAIN")
+[ -n "$ADMIN" ] || ADMIN=$(ask "Administrator's address" "")
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+DOMAIN=$(lower "$DOMAIN")
+MAIL_HOST=$(lower "$MAIL_HOST")
+ADMIN=$(lower "$ADMIN")
+
+valid_name() {
+	case $1 in
+	"" | *[!a-z0-9.-]* | .* | *. | *..* | *.-* | *-.* | -*) return 1 ;;
+	*.*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+valid_name "$DOMAIN" || die "not a domain name: $DOMAIN"
+valid_name "$MAIL_HOST" || die "not a host name: $MAIL_HOST"
+case $ADMIN in
+*@"$DOMAIN") ;;
+*) die "the administrator's address must be in $DOMAIN: $ADMIN" ;;
+esac
+ADMIN_LOCAL=${ADMIN%@*}
+case $ADMIN_LOCAL in
+"" | *[!a-z0-9._+-]*) die "not a mailbox address: $ADMIN" ;;
+esac
+POSTMASTER=postmaster@$DOMAIN
+
+# The addresses mox listens on for the internet: the source address of the default routes. The
+# documentation addresses below are never contacted; they only pick a route.
+detect_ips() {
+	for target in 192.0.2.1 2001:db8::1; do
+		ip route get "$target" 2>/dev/null |
+			sed -n 's/.* src \([0-9a-fA-F.:]*\).*/\1/p' | head -n 1
+	done
+}
+[ -n "$IPS" ] || IPS=$(detect_ips | tr '\n' ' ')
+IPS=$(printf '%s' "$IPS" | tr -s ' ' | sed 's/^ //; s/ $//')
+[ -n "$IPS" ] || die "could not find this server's addresses; pass --ip"
+
+is_private() {
+	case $1 in
+	10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].* | f[cd]*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+say "Domain:         $DOMAIN"
+say "Mail host:      $MAIL_HOST"
+say "Administrator:  $ADMIN"
+say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
+say "Folder:         $DIR"
+say "Engine:         $ENGINE"
+
+# --- Files ----------------------------------------------------------------------------------------
+
+umask 077
+mkdir -p "$DIR/config" "$DIR/keys" "$DIR/mox/config/dkim" "$DIR/mox/data" "$DIR/postgres"
+# The bundle's own file: replaced on every run, so an upgrade brings its changes.
+cp "$SRC/compose.yaml" "$DIR/compose.yaml"
+chmod 644 "$DIR/compose.yaml"
+
+rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+
+WEBMAIL_IMAGE=${IMAPIO_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE_PIN}
+
+step "Settings"
+if [ -f "$DIR/.env" ]; then
+	say "$DIR/.env kept; image versions set to this bundle's"
+	# Only the image lines change: the versions are the bundle's, everything else stays as generated.
+	sed -i \
+		-e "s|^MOX_IMAGE=.*|MOX_IMAGE=$MOX_IMAGE_PIN|" \
+		-e "s|^WEBMAIL_IMAGE=.*|WEBMAIL_IMAGE=$WEBMAIL_IMAGE|" \
+		-e "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN|" \
+		"$DIR/.env"
+else
+	db_password=$(rand_hex 24)
+	master_key=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n')
+	cat >"$DIR/.env" <<EOF
+# Written once by install.sh. Back it up with the rest of this folder; the master key and keys/ are
+# needed to read the stored passwords. Re-running install.sh changes only the image lines.
+MOX_IMAGE=$MOX_IMAGE_PIN
+WEBMAIL_IMAGE=$WEBMAIL_IMAGE
+POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN
+
+IMAPIO_DOMAIN=$DOMAIN
+IMAPIO_MAIL_HOST=$MAIL_HOST
+IMAPIO_BOOTSTRAP_ADMIN_EMAIL=$ADMIN
+IMAPIO_IPS=$IPS
+IMAPIO_PUBLIC_IP=$PUBLIC_IP
+
+POSTGRES_PASSWORD=$db_password
+IMAPIO_DATABASE_URL=postgres://imapio:$db_password@127.0.0.1:5432/imapio?sslmode=disable
+IMAPIO_MASTER_KEY=$master_key
+EOF
+	say "$DIR/.env written"
+fi
+
+step "Images"
+for image in "$(env_value MOX_IMAGE)" "$(env_value WEBMAIL_IMAGE)" "$(env_value POSTGRES_IMAGE)"; do
+	if "$ENGINE" image inspect "$image" >/dev/null 2>&1; then
+		say "$image present"
+	else
+		"$ENGINE" pull "$image"
+	fi
+done
+
+# --- Checks: reported, never fatal ----------------------------------------------------------------
+
+step "Checks"
+# mox's image has the tools for both checks, so the host needs none.
+moxrun() { compose run --rm --no-deps -T "$@"; }
+
+port25_host=${PORT25_CHECK%:*}
+port25_port=25
+[ "$port25_host" = "$PORT25_CHECK" ] || port25_port=${PORT25_CHECK##*:}
+banner=$(moxrun --entrypoint sh mox -c "sleep 5 | nc -w 10 $port25_host $port25_port 2>/dev/null | head -n 1" 2>/dev/null || true)
+case $banner in
+220*) say "Outbound port 25: open ($port25_host answered)" ;;
+*) say "Outbound port 25: BLOCKED or unreachable ($port25_host did not answer). Mail to other servers will" \
+	"wait in the queue until your provider opens port 25." ;;
+esac
+
+check_ips=${PUBLIC_IP:-$IPS}
+for ip in $check_ips; do
+	is_private "$ip" && say "Address $ip is private: pass --public-ip if this server is behind NAT."
+	# nslookup asks the DNS alone; a lookup through the system would answer from /etc/hosts first.
+	names=$(moxrun --entrypoint nslookup mox "$ip" 2>/dev/null | sed -n 's/.*name = //p' | tr '\n' ' ' || true)
+	case " $names " in
+	*" $MAIL_HOST "* | *" $MAIL_HOST. "*) say "Reverse DNS of $ip: $MAIL_HOST (matches)" ;;
+	"  ") say "Reverse DNS of $ip: none. Ask your provider to set it to $MAIL_HOST; other servers may refuse mail." ;;
+	*) say "Reverse DNS of $ip: ${names% } (does NOT match $MAIL_HOST). Ask your provider to set it to $MAIL_HOST." ;;
+	esac
+done
+
+# --- mox ------------------------------------------------------------------------------------------
+
+step "Mail server"
+MOXCONF=$DIR/mox/config
+
+if [ -n "$EXTRA_CA" ] && ! [ -f "$MOXCONF/extra-ca.pem" ]; then
+	cp "$EXTRA_CA" "$MOXCONF/extra-ca.pem"
+fi
+
+# Two DKIM keys from mox's own command, as mox itself makes them: one signs, the other is a spare to
+# switch to by a config change.
+# The key file for selector suffix $1 (a or b), by name only; nothing when there is none yet.
+dkim_key() {
+	for f in "$MOXCONF"/dkim/*"$1._domainkey.$DOMAIN.rsa2048.privatekey.pkcs8.pem"; do
+		[ -f "$f" ] && basename "$f" && return
+	done
+	return 0
+}
+year=$(date +%Y)
+for s in a b; do
+	if [ -z "$(dkim_key "$s")" ]; then
+		key=$MOXCONF/dkim/$year$s._domainkey.$DOMAIN.rsa2048.privatekey.pkcs8.pem
+		moxrun mox mox dkim genrsa >"$key.tmp"
+		mv "$key.tmp" "$key"
+	fi
+done
+dkim_a=$(dkim_key a)
+dkim_b=$(dkim_key b)
+selector_a=${dkim_a%%._domainkey.*}
+selector_b=${dkim_b%%._domainkey.*}
+
+if [ -f "$MOXCONF/mox.conf" ]; then
+	say "mox.conf kept"
+else
+	{
+		say "# Written once by install.sh. mox reads it at start; edit, then restart mox."
+		say "DataDir: ../data"
+		say "User: $MOX_UID"
+		say "LogLevel: info"
+		say "Hostname: $MAIL_HOST"
+		say "AdminPasswordFile: adminpasswd"
+		if [ -f "$MOXCONF/extra-ca.pem" ]; then
+			say "TLS:"
+			say "${T}CA:"
+			say "${T}${T}AdditionalToSystem: true"
+			say "${T}${T}CertFiles:"
+			say "${T}${T}${T}- extra-ca.pem"
+		fi
+		say "ACME:"
+		say "${T}acme:"
+		say "${T}${T}DirectoryURL: $ACME_DIRECTORY"
+		say "${T}${T}ContactEmail: $ADMIN"
+		say "Listeners:"
+		say "${T}public:"
+		say "${T}${T}IPs:"
+		for ip in $IPS; do say "${T}${T}${T}- $ip"; done
+		if [ -n "$PUBLIC_IP" ]; then
+			say "${T}${T}NATIPs:"
+			say "${T}${T}${T}- $PUBLIC_IP"
+		fi
+		say "${T}${T}TLS:"
+		say "${T}${T}${T}ACME: acme"
+		say "${T}${T}SMTP:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}Submissions:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}IMAPS:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}AutoconfigHTTPS:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}MTASTSHTTPS:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}WebserverHTTP:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}WebserverHTTPS:"
+		say "${T}${T}${T}Enabled: true"
+		say "# The webmail's side: loopback only. Plain IMAP and submission never leave this machine, and"
+		say "# the admin interface is never on a public address. mox's own webmail and account pages are"
+		say "# off, so the public site is the webmail's alone."
+		say "${T}internal:"
+		say "${T}${T}IPs:"
+		say "${T}${T}${T}- 127.0.0.1"
+		say "${T}${T}IMAP:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}${T}NoRequireSTARTTLS: true"
+		say "${T}${T}Submission:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}${T}NoRequireSTARTTLS: true"
+		say "${T}${T}AccountHTTP:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}${T}Port: 1080"
+		say "${T}${T}${T}Path: /account/"
+		say "${T}${T}AdminHTTP:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}${T}Port: 1080"
+		say "Postmaster:"
+		say "${T}Account: $POSTMASTER"
+		say "${T}Mailbox: Postmaster"
+		say "HostTLSRPT:"
+		say "${T}Account: $POSTMASTER"
+		say "${T}Mailbox: TLSRPT"
+		say "${T}Localpart: tlsreports"
+	} >"$MOXCONF/mox.conf"
+	say "mox.conf written"
+fi
+
+# An account as mox's own AccountAdd makes it, except that its person may choose their own password.
+account() {
+	say "${T}$1:"
+	say "${T}${T}Domain: $DOMAIN"
+	say "${T}${T}Destinations:"
+	say "${T}${T}${T}$1: nil"
+	say "${T}${T}RejectsMailbox: Rejects"
+	say "${T}${T}JunkFilter:"
+	say "${T}${T}${T}Threshold: 0.95"
+	say "${T}${T}${T}Params:"
+	say "${T}${T}${T}${T}Onegrams: true"
+	say "${T}${T}${T}${T}MaxPower: 0.01"
+	say "${T}${T}${T}${T}TopWords: 10"
+	say "${T}${T}${T}${T}IgnoreWords: 0.1"
+	say "${T}${T}${T}${T}RareWords: 2"
+	say "${T}${T}AutomaticJunkFlags:"
+	say "${T}${T}${T}Enabled: true"
+	say "${T}${T}${T}JunkMailboxRegexp: ^(junk|spam)"
+	say "${T}${T}${T}NeutralMailboxRegexp: ^(inbox|neutral|postmaster|dmarc|tlsrpt|rejects)"
+	say "${T}${T}SubjectPass:"
+	say "${T}${T}${T}Period: 12h0m0s"
+}
+
+if [ -f "$MOXCONF/domains.conf" ]; then
+	say "domains.conf kept"
+else
+	{
+		say "# Written once by install.sh; from then on mox and the dashboard keep it."
+		say "Domains:"
+		say "${T}$DOMAIN:"
+		say "${T}${T}LocalpartCatchallSeparator: +"
+		say "${T}${T}DKIM:"
+		say "${T}${T}${T}Selectors:"
+		say "${T}${T}${T}${T}$selector_a:"
+		say "${T}${T}${T}${T}${T}Expiration: 72h"
+		say "${T}${T}${T}${T}${T}PrivateKeyFile: dkim/$dkim_a"
+		say "${T}${T}${T}${T}$selector_b:"
+		say "${T}${T}${T}${T}${T}Expiration: 72h"
+		say "${T}${T}${T}${T}${T}PrivateKeyFile: dkim/$dkim_b"
+		say "${T}${T}${T}Sign:"
+		say "${T}${T}${T}${T}- $selector_a"
+		# Reports go to the domain's postmaster account, as for a domain the dashboard adds.
+		say "${T}${T}DMARC:"
+		say "${T}${T}${T}Localpart: dmarcreports"
+		say "${T}${T}${T}Account: $POSTMASTER"
+		say "${T}${T}${T}Mailbox: DMARC"
+		say "${T}${T}MTASTS:"
+		say "${T}${T}${T}PolicyID: $(date -u +%Y%m%dT%H%M%S)"
+		say "${T}${T}${T}Mode: enforce"
+		say "${T}${T}${T}MaxAge: 24h0m0s"
+		say "${T}${T}${T}MX:"
+		say "${T}${T}${T}${T}- $MAIL_HOST"
+		say "${T}${T}TLSRPT:"
+		say "${T}${T}${T}Localpart: tlsreports"
+		say "${T}${T}${T}Account: $POSTMASTER"
+		say "${T}${T}${T}Mailbox: TLSRPT"
+		say "Accounts:"
+		account "$POSTMASTER"
+		[ "$ADMIN" = "$POSTMASTER" ] || account "$ADMIN"
+		say "# The mail host's web requests go to the webmail; mox answers ACME, MTA-STS and autoconfig"
+		say "# itself, before these handlers."
+		say "WebHandlers:"
+		say "${T}-"
+		say "${T}${T}LogName: imapio"
+		say "${T}${T}Domain: $MAIL_HOST"
+		say "${T}${T}PathRegexp: ^/"
+		say "${T}${T}WebForward:"
+		say "${T}${T}${T}URL: http://127.0.0.1:8090/"
+		say "${T}${T}${T}ResponseHeaders:"
+		say "${T}${T}${T}${T}Strict-Transport-Security: max-age=31536000"
+	} >"$MOXCONF/domains.conf"
+	say "domains.conf written"
+fi
+
+# One administrator password, two forms: the webmail reads it in plain, mox reads its bcrypt hash.
+if [ -f "$DIR/config/mox-admin-password" ]; then
+	say "mox administrator password kept"
+else
+	admin_pw=$(rand_hex 24)
+	printf '%s\n' "$admin_pw" | moxrun mox mox setadminpassword >/dev/null
+	printf '%s' "$admin_pw" >"$DIR/config/mox-admin-password"
+	unset admin_pw
+	say "mox administrator password written"
+fi
+# The webmail runs as user 65532; only it reads its folders.
+chown 65532:65532 "$DIR/config" "$DIR/config/mox-admin-password" "$DIR/keys"
+chmod 400 "$DIR/config/mox-admin-password"
+
+# --- The webmail ----------------------------------------------------------------------------------
+
+step "Webmail"
+if [ -f "$DIR/config/imapio.yaml" ]; then
+	say "imapio.yaml kept"
+else
+	cat >"$DIR/config/imapio.yaml" <<EOF
+# Written once by install.sh. Every key: docs/hosting/configuration.md in the webmail repository.
+# Edits apply when the webmail restarts.
+
+# Who may sign in. Add each domain you create in the dashboard.
+signin:
+  allow: ["$DOMAIN"]
+
+# The address people open, for the links Imapio mails.
+webmail: "https://$MAIL_HOST"
+
+# mox, on this machine's loopback interface. The webmail container maps the mail host's name to
+# 127.0.0.1, since mox answers its admin interface only to its own name, localhost or an address.
+bundled:
+  imap:  {host: "$MAIL_HOST", port: 143, tls: "none"}
+  smtp:  {host: "$MAIL_HOST", port: 587, tls: "none"}
+  admin: "http://$MAIL_HOST:1080/admin/"
+  adminPasswordFile: mox-admin-password
+
+# mox forwards the web requests from loopback and passes the client's address along.
+trustProxy: ["127.0.0.1/32"]
+EOF
+	chown 65532:65532 "$DIR/config/imapio.yaml"
+	chmod 400 "$DIR/config/imapio.yaml"
+	say "imapio.yaml written"
+fi
+
+if [ -f "$DIR/keys/keyset.json" ]; then
+	say "keyset kept"
+else
+	compose run --rm --no-deps -T keys init --out /etc/imapio-keys/keyset.json >/dev/null
+	say "keyset written"
+fi
+
+# --- Start ----------------------------------------------------------------------------------------
+
+step "Start"
+compose up -d --remove-orphans
+
+# $1 what is awaited, then the command that succeeds once it is there. Two minutes at most.
+await() {
+	what=$1
+	shift
+	tries=0
+	until "$@" >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || die "$what did not start; see: $ENGINE compose -f $DIR/compose.yaml logs"
+		sleep 2
+	done
+}
+await "mox" compose exec -T mox mox config account list
+await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+say "mox and the webmail are running"
+
+# The first mailbox's password: set once, shown once, never stored here.
+first_password=
+if ! [ -f "$DIR/.first-mailbox" ]; then
+	first_password=$(rand_hex 12)
+	printf '%s\n' "$first_password" | compose exec -T mox mox setaccountpassword "$ADMIN" >/dev/null
+	date -u >"$DIR/.first-mailbox"
+	say "Password set for $ADMIN"
+fi
+
+# The webmail makes its administrator only of someone who has signed in before it started, so the
+# install signs in once for the administrator and restarts it.
+if ! [ -f "$DIR/.first-sign-in" ] && [ -n "$first_password" ]; then
+	body=$(printf '{"email":"%s","password":"%s"}' "$ADMIN" "$first_password")
+	if compose exec -T mox wget -q -O /dev/null --header 'Content-Type: application/json' \
+		--post-data "$body" http://127.0.0.1:8090/api/v1/auth/login; then
+		compose restart backend >/dev/null
+		await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+		date -u >"$DIR/.first-sign-in"
+		say "$ADMIN is the webmail's administrator"
+	else
+		say "Signing in as $ADMIN failed; sign in once, then run: $ENGINE compose -f $DIR/compose.yaml restart backend"
+	fi
+fi
+
+# --- What to do next ------------------------------------------------------------------------------
+
+step "DNS records"
+say "Set these at your DNS provider. Reverse DNS (PTR) of each address must be $MAIL_HOST; your server"
+say "provider sets that, not your DNS provider."
+say ""
+say "BEGIN DNS RECORDS"
+for ip in ${PUBLIC_IP:-$IPS}; do
+	case $ip in
+	*:*) say "$MAIL_HOST.                    AAAA $ip" ;;
+	*) say "$MAIL_HOST.                    A $ip" ;;
+	esac
+done
+compose exec -T mox mox config dnsrecords "$DOMAIN" ||
+	say "; mox could not print the records now; run: $ENGINE compose -f $DIR/compose.yaml exec mox mox config dnsrecords $DOMAIN"
+say "END DNS RECORDS"
+
+step "Done"
+say "Webmail:        https://$MAIL_HOST (once the records are set)"
+say "Administrator:  $ADMIN"
+if [ -n "$first_password" ]; then
+	say "Password:       $first_password"
+	say "This password is shown only now. Sign in and change it in Settings."
+else
+	say "Password:       unchanged"
+fi

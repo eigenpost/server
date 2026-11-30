@@ -1,0 +1,99 @@
+# Imapio's server bundle: mox, the webmail and its database on one machine. install.sh copies this file
+# into the install folder and writes .env beside it; run it from there with that .env.
+#
+# Everything uses the host's network. mox needs the machine's real addresses for mail (the address a
+# message comes from decides spam checks and SPF), and on the host's network the webmail and the
+# database can listen on the loopback interface alone, where mox's private side is too. Nothing but mox
+# listens on a public address.
+name: imapio
+
+# Docker keeps logs forever by default, which fills a small server's disk.
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "5"}
+
+x-webmail: &webmail
+  image: ${WEBMAIL_IMAGE}
+  network_mode: host
+  environment: &webmail-env
+    IMAPIO_DATABASE_URL: ${IMAPIO_DATABASE_URL}
+    IMAPIO_MASTER_KEY: ${IMAPIO_MASTER_KEY}
+
+services:
+  postgres:
+    <<: *logging
+    image: ${POSTGRES_IMAGE}
+    network_mode: host
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=5432"]
+    environment:
+      POSTGRES_USER: imapio
+      POSTGRES_DB: imapio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "imapio", "-d", "imapio"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # Takes 25, 465 and 993 for mail and 80 and 443 for the web on the public addresses, and IMAP,
+  # submission and its admin interface on loopback (mox/config/mox.conf).
+  mox:
+    <<: *logging
+    image: ${MOX_IMAGE}
+    network_mode: host
+    working_dir: /mox
+    command: ["mox", "serve"]
+    environment:
+      # Tells mox it runs in a container, so it writes no service files of its own.
+      MOX_DOCKER: "yes"
+    volumes:
+      - ./mox/config:/mox/config
+      - ./mox/data:/mox/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:1080/admin/"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # Brings the database up to the webmail's version, then exits; the webmail starts only after it.
+  migrate:
+    <<: [*logging, *webmail]
+    command: ["migrate"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  backend:
+    <<: [*logging, *webmail]
+    environment:
+      <<: *webmail-env
+      IMAPIO_CONFIG: /etc/imapio/imapio.yaml
+      IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
+      IMAPIO_ADDR: 127.0.0.1:8090
+      IMAPIO_COOKIE_SECURE: "true"
+      IMAPIO_BOOTSTRAP_ADMIN_EMAIL: ${IMAPIO_BOOTSTRAP_ADMIN_EMAIL}
+    volumes:
+      - ./config:/etc/imapio:ro
+      - ./keys:/etc/imapio-keys:ro
+    # mox answers its admin interface only to its own name, so the webmail reaches mox by the mail
+    # host's name, here on loopback rather than the public address where nothing private listens.
+    extra_hosts:
+      - "${IMAPIO_MAIL_HOST}:127.0.0.1"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      # The webmail reads mox's domains at start; before then their people would go to discovery.
+      mox: {condition: service_healthy}
+    restart: unless-stopped
+
+  # `docker compose run --rm keys init|add|rotate|retire`: the only service that writes the keys.
+  keys:
+    <<: *webmail
+    profiles: [tools]
+    entrypoint: ["/imapio", "keys"]
+    environment:
+      <<: *webmail-env
+      IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
+    volumes:
+      - ./keys:/etc/imapio-keys
