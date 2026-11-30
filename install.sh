@@ -525,21 +525,6 @@ if ! [ -f "$DIR/.first-mailbox" ]; then
 	say "Password set for $ADMIN"
 fi
 
-# The webmail makes its administrator only of someone who has signed in before it started, so the
-# install signs in once for the administrator and restarts it.
-if ! [ -f "$DIR/.first-sign-in" ] && [ -n "$first_password" ]; then
-	body=$(printf '{"email":"%s","password":"%s"}' "$ADMIN" "$first_password")
-	if compose exec -T mox wget -q -O /dev/null --header 'Content-Type: application/json' \
-		--post-data "$body" http://127.0.0.1:8090/api/v1/auth/login; then
-		compose restart backend >/dev/null
-		await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
-		date -u >"$DIR/.first-sign-in"
-		say "$ADMIN is the webmail's administrator"
-	else
-		say "Signing in as $ADMIN failed; sign in once, then run: $ENGINE compose -f $DIR/compose.yaml restart backend"
-	fi
-fi
-
 # --- What to do next ------------------------------------------------------------------------------
 
 step "DNS records"

@@ -25,6 +25,8 @@ Limits, stated plainly:
 - The reverse DNS name of the server's address must be the mail host. Your server provider sets it; the
   install checks it.
 - mox is not yet 1.0.
+- mox sees every webmail login as coming from the server itself, so its failed-login slowdown applies to
+  everyone together.
 
 ## Upgrade
 
@@ -90,16 +92,15 @@ the webmail's user can read it), and mox reads its bcrypt hash, written by `mox 
 
 ### The first administrator
 
-The webmail promotes `IMAPIO_BOOTSTRAP_ADMIN_EMAIL` only for someone who signed in before it started.
-So the install signs in once as the administrator, over loopback, and restarts the webmail; the
-dashboard is there at the administrator's first sign-in.
+The administrator's address goes to the webmail as `IMAPIO_BOOTSTRAP_ADMIN_EMAIL`; the webmail makes
+it administrator at its first sign-in.
 
 ### What a re-run changes
 
 Only the image lines of `.env` (the versions are the bundle's) and `compose.yaml` (the bundle's own
 file). Every other file is written only when it is missing: `.env`'s secrets, mox's configuration and
-keys, the webmail's operator file and keyset. Markers keep the first mailbox's password and the first
-sign-in from happening twice.
+keys, the webmail's operator file and keyset. A marker keeps the first mailbox's password from being
+set twice.
 
 ### Trusting a test CA
 
