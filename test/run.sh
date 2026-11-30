@@ -23,6 +23,12 @@ SUMMARY=
 
 sim() { docker compose -f "$TEST/compose.yaml" "$@"; }
 client() { sim run --rm -T client "$@"; }
+# The client's API calls go to host $1 instead of the webmail's.
+client_at() {
+	host=$1
+	shift
+	sim run --rm -T -e WEBMAIL_HOST="$host" client "$@"
+}
 elapsed() { echo $(($(date +%s) - START)); }
 log() { printf '\n[%4ss] %s\n' "$(elapsed)" "$*"; }
 pass() {
@@ -114,6 +120,12 @@ example.org {
 	}
 	errors
 }
+example.net {
+	file /zones/db.example.net {
+		reload 1s
+	}
+	errors
+}
 . {
 	hosts {
 		192.0.2.40 pebble
@@ -131,8 +143,10 @@ EOF
 # reverse DNS.
 printf 'mail IN A 192.0.2.10\n' >"$WORK/zones/example.com.records"
 printf 'mail IN A 192.0.2.20\n' >"$WORK/zones/example.org.records"
+# Another domain, a client's own, holding an admin host and nothing else until the install's records.
+: >"$WORK/zones/example.net.records"
 printf '10 IN PTR mail.example.com.\n20 IN PTR mail.example.org.\n' >"$WORK/zones/2.0.192.in-addr.arpa.records"
-for zone in example.com example.org 2.0.192.in-addr.arpa; do write_zone "$zone"; done
+for zone in example.com example.org example.net 2.0.192.in-addr.arpa; do write_zone "$zone"; done
 
 # --- The simulated internet -----------------------------------------------------------------------
 
@@ -180,6 +194,13 @@ install() {
 	[ "${status:-0}" -eq 0 ] || die "install.sh on $box failed ($status)"
 }
 records() { sed -n '/^BEGIN DNS RECORDS$/,/^END DNS RECORDS$/p' "$1" | sed '1d;$d'; }
+# The server's printed records split by zone: the admin hosts on example.net go to theirs.
+set_server_records() {
+	records "$1" | awk '$1 !~ /\.example\.net\.$/' >"$WORK/zones/example.com.records"
+	records "$1" | awk '$1 ~ /\.example\.net\.$/' >"$WORK/zones/example.net.records"
+	write_zone example.com
+	write_zone example.net
+}
 password() { sed -n 's/^Password: *//p' "$1"; }
 
 log "Installing example.org on the outside server"
@@ -188,7 +209,8 @@ grep -q 'Outbound port 25: BLOCKED' "$WORK/outside-1.log" || die "a closed port 
 pass "outside installed; closed port 25 reported and not fatal"
 
 log "Installing example.com on the server under test"
-install server 1 192.0.2.20 --domain example.com --admin admin@example.com
+install server 1 192.0.2.20 --domain example.com --admin admin@example.com \
+	--admin-host admin.example.com --admin-host manage.example.net
 grep -q 'Outbound port 25: open' "$WORK/server-1.log" || die "the open port 25 was not found"
 grep -q 'Reverse DNS of 192.0.2.10: mail.example.com (matches)' "$WORK/server-1.log" || die "reverse DNS not checked"
 ADMIN_PASSWORD=$(password "$WORK/server-1.log")
@@ -199,20 +221,28 @@ pass "server installed; port 25 and reverse DNS reported; one-time password prin
 # --- 2. The printed records, and certificates -----------------------------------------------------
 
 log "Setting the printed records"
-records "$WORK/server-1.log" >"$WORK/zones/example.com.records"
+set_server_records "$WORK/server-1.log"
 records "$WORK/outside-1.log" >"$WORK/zones/example.org.records"
 grep -q '_domainkey.example.com.' "$WORK/zones/example.com.records" || die "no DKIM record printed"
-write_zone example.com
+grep -q '^manage.example.net. .* A 192.0.2.10' "$WORK/zones/example.net.records" || die "no record for the admin host"
 write_zone example.org
 await_dns mta-sts.example.com 192.0.2.10
+await_dns manage.example.net 192.0.2.10
 await_dns mta-sts.example.org 192.0.2.20
 pass "records from mox set in DNS"
 
 log "Waiting for certificates from Pebble"
 client wait-https \
 	https://mail.example.com/healthz https://mta-sts.example.com/.well-known/mta-sts.txt \
-	https://mail.example.org/healthz https://mta-sts.example.org/.well-known/mta-sts.txt
-pass "certificates issued; the webmail answers over HTTPS through mox"
+	https://mail.example.org/healthz https://mta-sts.example.org/.well-known/mta-sts.txt \
+	https://admin.example.com/healthz https://manage.example.net/healthz
+pass "certificates issued for the mail and admin hosts; the backend answers over HTTPS through mox"
+
+log "Checking which app each host serves"
+client title https://mail.example.com/ "Imapio"
+client title https://admin.example.com/ "Imapio administration"
+client title https://manage.example.net/ "Imapio administration"
+pass "the webmail host serves the webmail; both admin hosts serve the admin app"
 
 log "Checking that only mox faces the network"
 # The admin and account interfaces, plain IMAP and submission, the webmail and the database.
@@ -221,12 +251,18 @@ pass "admin interface, plain mail ports, webmail and database closed from outsid
 
 # --- 3 and 4. The dashboard -----------------------------------------------------------------------
 
-log "Signing in as the administrator and adding alice@example.com"
-TOKEN=$(client login admin@example.com "$ADMIN_PASSWORD")
+log "Signing in as the administrator on an admin host and adding alice@example.com"
+TOKEN=$(client_at admin.example.com login admin@example.com "$ADMIN_PASSWORD")
 ALICE_PASSWORD=sim-$(date +%s)-alice
-client add-mailbox "$TOKEN" alice@example.com "$ALICE_PASSWORD"
-client mailboxes "$TOKEN" example.com | grep -qx alice@example.com || die "alice is not listed"
-pass "administrator signed in; alice@example.com added through the admin API"
+client_at admin.example.com add-mailbox "$TOKEN" alice@example.com "$ALICE_PASSWORD"
+client_at admin.example.com mailboxes "$TOKEN" example.com | grep -qx alice@example.com || die "alice is not listed"
+pass "administrator signed in on admin.example.com; alice@example.com added through the admin API there"
+
+log "Signing in as alice on the admin hosts and on the webmail"
+client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
+client_at manage.example.net login-refused alice@example.com "$ALICE_PASSWORD"
+client login alice@example.com "$ALICE_PASSWORD" >/dev/null
+pass "alice refused with 403 administrator_required on both admin hosts; signs in to the webmail"
 
 # --- 5 and 6. Mail out and in ---------------------------------------------------------------------
 
@@ -258,10 +294,24 @@ diff "$WORK/before.sum" "$WORK/after.sum" || die "the upgrade rewrote generated 
 grep -q '^Password: *unchanged' "$WORK/server-2.log" || die "the upgrade changed the administrator's password"
 pass "upgrade kept every generated file"
 
-TOKEN=$(client login admin@example.com "$ADMIN_PASSWORD")
-client mailboxes "$TOKEN" example.com | grep -qx alice@example.com || die "alice is gone after the upgrade"
+TOKEN=$(client_at manage.example.net login admin@example.com "$ADMIN_PASSWORD")
+client_at manage.example.net mailboxes "$TOKEN" example.com | grep -qx alice@example.com ||
+	die "alice is gone after the upgrade"
 client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "$IN_SUBJECT"
 pass "after the upgrade: administrator still administrator, alice and her mail still there"
+
+log "Running the install again with one more admin host"
+install server 3 192.0.2.20 --admin-host console.example.net
+sim exec -T server grep -qF '"console.example.net"' /opt/imapio/config/imapio.yaml ||
+	die "the new admin host is not in imapio.yaml"
+grep -q '^Password: *unchanged' "$WORK/server-3.log" || die "adding an admin host changed the password"
+set_server_records "$WORK/server-3.log"
+await_dns console.example.net 192.0.2.10
+client wait-https https://console.example.net/healthz
+client title https://console.example.net/ "Imapio administration"
+client title https://admin.example.com/ "Imapio administration"
+client_at console.example.net login-refused alice@example.com "$ALICE_PASSWORD"
+pass "an admin host added on a re-run gets its record, certificate and the admin app; the others stay"
 
 # --- The admin secret never shows -----------------------------------------------------------------
 

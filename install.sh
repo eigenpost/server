@@ -5,10 +5,12 @@
 #
 # Run as root. Answers come from flags or, on a terminal, from questions:
 #   sh install.sh --domain example.com --admin alice@example.com [--mail-host mail.example.com]
-#                 [--dir /opt/imapio] [--ip 192.0.2.10] [--public-ip 198.51.100.7] [--yes]
+#                 [--admin-host admin.example.com]... [--dir /opt/imapio] [--ip 192.0.2.10]
+#                 [--public-ip 198.51.100.7] [--yes]
 #
 # Running it again upgrades: it pulls the versions this script pins and restarts, and keeps every file it
-# generated before, so mailboxes, mail, users and settings stay.
+# generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a re-run is
+# added to the ones already there.
 #
 # For tests, these environment variables replace the real internet:
 #   IMAPIO_ACME_DIRECTORY   the certificate authority's ACME directory (default Let's Encrypt)
@@ -33,6 +35,7 @@ PORT25_CHECK=${IMAPIO_PORT25_CHECK:-gmail-smtp-in.l.google.com}
 
 DOMAIN=
 MAIL_HOST=
+ADMIN_HOSTS=
 ADMIN=
 DIR=/opt/imapio
 IPS=
@@ -51,11 +54,14 @@ die() {
 usage() {
 	cat <<'EOF'
 Usage: install.sh [--domain example.com] [--admin alice@example.com] [--mail-host mail.example.com]
-                  [--dir /opt/imapio] [--ip ADDRESS[,ADDRESS]] [--public-ip ADDRESS] [--yes]
+                  [--admin-host admin.example.com]... [--dir /opt/imapio] [--ip ADDRESS[,ADDRESS]]
+                  [--public-ip ADDRESS] [--yes]
 
   --domain      the first mail domain
   --admin       the administrator's address in that domain; it becomes the first mailbox
   --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
+  --admin-host  a host name for the admin app, on any domain (default admin.<domain>); repeat for more.
+                On a re-run, each one given is added to those already there
   --dir         where everything is kept (default /opt/imapio)
   --ip          the addresses mox listens on for the internet (default: this server's outgoing ones)
   --public-ip   the public address, when the server sits behind a one-to-one NAT
@@ -68,6 +74,7 @@ while [ $# -gt 0 ]; do
 	--domain) DOMAIN=${2:-}; shift 2 ;;
 	--admin) ADMIN=${2:-}; shift 2 ;;
 	--mail-host) MAIL_HOST=${2:-}; shift 2 ;;
+	--admin-host) ADMIN_HOSTS="$ADMIN_HOSTS ${2:-}"; shift 2 ;;
 	--dir) DIR=${2:-}; shift 2 ;;
 	--ip) IPS=$(printf '%s' "${2:-}" | tr ',' ' '); shift 2 ;;
 	--public-ip) PUBLIC_IP=${2:-}; shift 2 ;;
@@ -130,6 +137,11 @@ ask() {
 [ -n "$DOMAIN" ] || DOMAIN=$(ask "Mail domain (example.com)" "")
 [ -n "$MAIL_HOST" ] || MAIL_HOST=$(ask "Mail server host name" "mail.$DOMAIN")
 [ -n "$ADMIN" ] || ADMIN=$(ask "Administrator's address" "")
+# The admin app's hosts: those of earlier runs, then any new ones. Asked only on the first run.
+KEPT_ADMIN_HOSTS=$(env_value IMAPIO_ADMIN_HOSTS | tr ',' ' ')
+if [ -z "$KEPT_ADMIN_HOSTS" ] && [ -z "$(printf '%s' "$ADMIN_HOSTS" | tr -d ' ')" ]; then
+	ADMIN_HOSTS=$(ask "Admin app host names, separated by spaces" "admin.$DOMAIN")
+fi
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 DOMAIN=$(lower "$DOMAIN")
@@ -145,6 +157,18 @@ valid_name() {
 }
 valid_name "$DOMAIN" || die "not a domain name: $DOMAIN"
 valid_name "$MAIL_HOST" || die "not a host name: $MAIL_HOST"
+merged=
+for host in $KEPT_ADMIN_HOSTS $ADMIN_HOSTS; do
+	host=$(lower "$host")
+	valid_name "$host" || die "not a host name: $host"
+	# The mail host is the webmail's; an admin host there would hide it.
+	[ "$host" != "$MAIL_HOST" ] || die "the admin app needs a host of its own, not $MAIL_HOST"
+	case " $merged " in
+	*" $host "*) ;;
+	*) merged="${merged:+$merged }$host" ;;
+	esac
+done
+ADMIN_HOSTS=$merged
 case $ADMIN in
 *@"$DOMAIN") ;;
 *) die "the administrator's address must be in $DOMAIN: $ADMIN" ;;
@@ -177,6 +201,7 @@ is_private() {
 say "Domain:         $DOMAIN"
 say "Mail host:      $MAIL_HOST"
 say "Administrator:  $ADMIN"
+say "Admin app:      $ADMIN_HOSTS"
 say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
 say "Folder:         $DIR"
 say "Engine:         $ENGINE"
@@ -196,12 +221,16 @@ WEBMAIL_IMAGE=${IMAPIO_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE_PIN}
 step "Settings"
 if [ -f "$DIR/.env" ]; then
 	say "$DIR/.env kept; image versions set to this bundle's"
-	# Only the image lines change: the versions are the bundle's, everything else stays as generated.
+	# Only the image lines change, and the admin hosts when one was added; everything else stays as
+	# generated.
 	sed -i \
 		-e "s|^MOX_IMAGE=.*|MOX_IMAGE=$MOX_IMAGE_PIN|" \
 		-e "s|^WEBMAIL_IMAGE=.*|WEBMAIL_IMAGE=$WEBMAIL_IMAGE|" \
 		-e "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN|" \
+		-e "s|^IMAPIO_ADMIN_HOSTS=.*|IMAPIO_ADMIN_HOSTS=$(printf '%s' "$ADMIN_HOSTS" | tr ' ' ',')|" \
 		"$DIR/.env"
+	grep -q '^IMAPIO_ADMIN_HOSTS=' "$DIR/.env" ||
+		printf 'IMAPIO_ADMIN_HOSTS=%s\n' "$(printf '%s' "$ADMIN_HOSTS" | tr ' ' ',')" >>"$DIR/.env"
 else
 	db_password=$(rand_hex 24)
 	master_key=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n')
@@ -214,6 +243,7 @@ POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN
 
 IMAPIO_DOMAIN=$DOMAIN
 IMAPIO_MAIL_HOST=$MAIL_HOST
+IMAPIO_ADMIN_HOSTS=$(printf '%s' "$ADMIN_HOSTS" | tr ' ' ',')
 IMAPIO_BOOTSTRAP_ADMIN_EMAIL=$ADMIN
 IMAPIO_IPS=$IPS
 IMAPIO_PUBLIC_IP=$PUBLIC_IP
@@ -368,6 +398,19 @@ else
 	say "mox.conf written"
 fi
 
+# A web handler that forwards host $1 to the webmail. mox gets each handler's host a certificate at its
+# first request.
+web_handler() {
+	say "${T}-"
+	say "${T}${T}LogName: $2"
+	say "${T}${T}Domain: $1"
+	say "${T}${T}PathRegexp: ^/"
+	say "${T}${T}WebForward:"
+	say "${T}${T}${T}URL: http://127.0.0.1:8090/"
+	say "${T}${T}${T}ResponseHeaders:"
+	say "${T}${T}${T}${T}Strict-Transport-Security: max-age=31536000"
+}
+
 # An account as mox's own AccountAdd makes it, except that its person may choose their own password.
 account() {
 	say "${T}$1:"
@@ -427,20 +470,23 @@ else
 		say "Accounts:"
 		account "$POSTMASTER"
 		[ "$ADMIN" = "$POSTMASTER" ] || account "$ADMIN"
-		say "# The mail host's web requests go to the webmail; mox answers ACME, MTA-STS and autoconfig"
-		say "# itself, before these handlers."
+		say "# The mail host's and the admin hosts' web requests go to the webmail, which tells the apps"
+		say "# apart by host; mox answers ACME, MTA-STS and autoconfig itself, before these handlers."
 		say "WebHandlers:"
-		say "${T}-"
-		say "${T}${T}LogName: imapio"
-		say "${T}${T}Domain: $MAIL_HOST"
-		say "${T}${T}PathRegexp: ^/"
-		say "${T}${T}WebForward:"
-		say "${T}${T}${T}URL: http://127.0.0.1:8090/"
-		say "${T}${T}${T}ResponseHeaders:"
-		say "${T}${T}${T}${T}Strict-Transport-Security: max-age=31536000"
+		web_handler "$MAIL_HOST" imapio
 	} >"$MOXCONF/domains.conf"
 	say "domains.conf written"
 fi
+# Admin hosts get their handlers here, on the first run as on later ones that add a host. A new one
+# goes first in the list; mox reloads domains.conf when it changes.
+for host in $ADMIN_HOSTS; do
+	grep -qF "LogName: imapio-admin-$host" "$MOXCONF/domains.conf" && continue
+	grep -q '^WebHandlers:$' "$MOXCONF/domains.conf" || say "WebHandlers:" >>"$MOXCONF/domains.conf"
+	web_handler "$host" "imapio-admin-$host" >"$MOXCONF/handler.tmp"
+	sed -i "/^WebHandlers:\$/r $MOXCONF/handler.tmp" "$MOXCONF/domains.conf"
+	rm "$MOXCONF/handler.tmp"
+	say "admin host $host added to mox"
+done
 
 # One administrator password, two forms: the webmail reads it in plain, mox reads its bcrypt hash.
 if [ -f "$DIR/config/mox-admin-password" ]; then
@@ -459,8 +505,22 @@ chmod 400 "$DIR/config/mox-admin-password"
 # --- The webmail ----------------------------------------------------------------------------------
 
 step "Webmail"
+hosts_yaml=$(for host in $ADMIN_HOSTS; do printf '"%s", ' "$host"; done | sed 's/, $//')
+config_changed=
 if [ -f "$DIR/config/imapio.yaml" ]; then
 	say "imapio.yaml kept"
+	# A host added on this run goes into the admin app's list, the only line a re-run may change.
+	if ! grep -qxF "  hosts: [$hosts_yaml]" "$DIR/config/imapio.yaml"; then
+		if grep -q '^admin:$' "$DIR/config/imapio.yaml"; then
+			sed -i "/^admin:\$/,/^[^ ]/ s|^  hosts: .*|  hosts: [$hosts_yaml]|" "$DIR/config/imapio.yaml"
+		else
+			printf '\nadmin:\n  hosts: [%s]\n' "$hosts_yaml" >>"$DIR/config/imapio.yaml"
+		fi
+		grep -qxF "  hosts: [$hosts_yaml]" "$DIR/config/imapio.yaml" ||
+			die "could not set admin.hosts in $DIR/config/imapio.yaml; set it to [$hosts_yaml] by hand"
+		config_changed=1
+		say "imapio.yaml: admin hosts now $ADMIN_HOSTS"
+	fi
 else
 	cat >"$DIR/config/imapio.yaml" <<EOF
 # Written once by install.sh. Every key: docs/hosting/configuration.md in the webmail repository.
@@ -480,6 +540,10 @@ bundled:
   smtp:  {host: "$MAIL_HOST", port: 587, tls: "none"}
   admin: "http://$MAIL_HOST:1080/admin/"
   adminPasswordFile: mox-admin-password
+
+# The admin app's addresses: the dashboard, for administrators only. Any host names, on any domain.
+admin:
+  hosts: [$hosts_yaml]
 
 # mox forwards the web requests from loopback and passes the client's address along.
 trustProxy: ["127.0.0.1/32"]
@@ -514,6 +578,11 @@ await() {
 }
 await "mox" compose exec -T mox mox config account list
 await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+# The webmail reads its operator file at start.
+if [ -n "$config_changed" ]; then
+	compose restart backend >/dev/null
+	await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+fi
 say "mox and the webmail are running"
 
 # The first mailbox's password: set once, shown once, never stored here.
@@ -532,11 +601,13 @@ say "Set these at your DNS provider. Reverse DNS (PTR) of each address must be $
 say "provider sets that, not your DNS provider."
 say ""
 say "BEGIN DNS RECORDS"
-for ip in ${PUBLIC_IP:-$IPS}; do
-	case $ip in
-	*:*) say "$MAIL_HOST.                    AAAA $ip" ;;
-	*) say "$MAIL_HOST.                    A $ip" ;;
-	esac
+for host in "$MAIL_HOST" $ADMIN_HOSTS; do
+	for ip in ${PUBLIC_IP:-$IPS}; do
+		case $ip in
+		*:*) say "$host.                    AAAA $ip" ;;
+		*) say "$host.                    A $ip" ;;
+		esac
+	done
 done
 compose exec -T mox mox config dnsrecords "$DOMAIN" ||
 	say "; mox could not print the records now; run: $ENGINE compose -f $DIR/compose.yaml exec mox mox config dnsrecords $DOMAIN"
@@ -544,6 +615,7 @@ say "END DNS RECORDS"
 
 step "Done"
 say "Webmail:        https://$MAIL_HOST (once the records are set)"
+for host in $ADMIN_HOSTS; do say "Admin app:      https://$host"; done
 say "Administrator:  $ADMIN"
 if [ -n "$first_password" ]; then
 	say "Password:       $first_password"

@@ -11,12 +11,14 @@ On a server with a public address, Docker (or rootful Podman) and a domain you c
 sh install.sh
 ```
 
-It asks for the mail domain, the mail server's host name (`mail.<domain>` by default) and the
-administrator's address, or takes them as flags (`--domain`, `--mail-host`, `--admin`, `--yes`; see
-`sh install.sh --help`). Everything goes into `/opt/imapio` (`--dir` to change it).
+It asks for the mail domain, the mail server's host name (`mail.<domain>` by default), the
+administrator's address and the admin app's host names (`admin.<domain>` by default; any names, on any
+domain), or takes them as flags (`--domain`, `--mail-host`, `--admin`, `--admin-host` once per host,
+`--yes`; see `sh install.sh --help`). Everything goes into `/opt/imapio` (`--dir` to change it).
 
-At the end it prints the DNS records to set, the webmail's address and the administrator's one-time
-password. The webmail answers at `https://<mail host>` once the records are set.
+At the end it prints the DNS records to set, the webmail's and the admin app's addresses and the
+administrator's one-time password. Once the records are set, the webmail answers at
+`https://<mail host>` and the admin app, for administrators only, at each admin host.
 
 Limits, stated plainly:
 
@@ -31,15 +33,20 @@ Limits, stated plainly:
 ## Upgrade
 
 Run `install.sh` again from a newer release. It pulls the versions that release pins and restarts; every
-file it generated before stays as it is.
+file it generated before stays as it is. To add an admin host, run it again with `--admin-host`; the
+hosts already there stay. Then set the new host's record, which it prints with the others.
 
 ## Test
 
 `make test` runs the install end to end on a simulated internet in containers: a DNS server, Let's
 Encrypt's test CA (Pebble), two fresh servers each running `install.sh` (`example.com` under test and
-`example.org` as someone else's mailbox), and a mail client. It sets the printed records, signs in as the
-administrator, adds a mailbox through the dashboard's API, sends mail both ways and checks DKIM, SPF and
-DMARC, re-runs the install and checks nothing was lost, then tears it all down. It needs the webmail
+`example.org` as someone else's mailbox), and a mail client. The server under test has two admin hosts,
+`admin.example.com` and `manage.example.net` on a domain of its own. The test sets the printed records,
+checks that each host gets a certificate and the right app (by the page's title), signs in as the
+administrator on an admin host and adds a mailbox through the admin API there, checks that the new
+mailbox's person is refused on the admin hosts, sends mail both ways and checks DKIM, SPF and DMARC,
+re-runs the install and checks nothing was lost, re-runs it once more to add a third admin host, then
+tears it all down. It needs the webmail
 image: `make webmail-image WEBMAIL_SRC=../imapio`.
 
 `make lint` runs shellcheck.
@@ -49,12 +56,15 @@ image: `make webmail-image WEBMAIL_SRC=../imapio`.
 ### mox serves the web itself; no Caddy
 
 mox owns ports 80 and 443, gets its certificates over ACME itself, and its web server forwards every
-request for the mail host to the webmail on `127.0.0.1:8090` (a `WebHandlers` entry in `domains.conf`).
+request for the mail host and the admin hosts to the webmail's backend on `127.0.0.1:8090` (one
+`WebHandlers` entry per host in `domains.conf`). The backend serves the admin app on the admin hosts and
+the webmail on the mail host, by the request's host. mox gets each handler's host its certificate at the
+first request, so an admin host on any domain needs only its DNS record.
 mox already needs 443 for its own ACME validation, MTA-STS and autoconfig, so a second server in front
 would have to hand those back to it. mox's forwarder keeps the `Host` header, sets `X-Forwarded-For`,
 flushes after every write (the webmail's live event stream) and forwards websockets. ACME, MTA-STS and
 autoconfig paths are answered by mox before the forward and don't clash with the webmail's. mox's own
-webmail and account pages are kept off the public listener, so the site is the webmail's alone. That
+webmail and account pages are kept off the public listener, so the sites are Imapio's alone. That
 drops Caddy from the bundle.
 
 ### Everything on the host's network
@@ -98,7 +108,9 @@ it administrator at its first sign-in.
 ### What a re-run changes
 
 Only the image lines of `.env` (the versions are the bundle's) and `compose.yaml` (the bundle's own
-file). Every other file is written only when it is missing: `.env`'s secrets, mox's configuration and
+file), and, when `--admin-host` names a new host, the admin hosts in `.env`, `admin.hosts` in
+`config/imapio.yaml` and a new handler in mox's `domains.conf`; the webmail then restarts to read it.
+Every other file is written only when it is missing: `.env`'s secrets, mox's configuration and
 keys, the webmail's operator file and keyset. A marker keeps the first mailbox's password from being
 set twice.
 

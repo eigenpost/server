@@ -6,6 +6,8 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
     client.py fetch URL [--cafile FILE]                 print a page once it answers
     client.py wait-https URL...                         wait until each URL answers with a valid certificate
     client.py login EMAIL PASSWORD                      print an access token
+    client.py login-refused EMAIL PASSWORD              require 403 administrator_required
+    client.py title URL TITLE                           require the page's <title> to be TITLE
     client.py add-mailbox TOKEN ADDRESS PASSWORD        add a mailbox through the admin API
     client.py mailboxes TOKEN DOMAIN                    print the domain's mailboxes
     client.py send HOST USER PASSWORD TO SUBJECT        send over submission (465)
@@ -107,6 +109,25 @@ def cmd_login(args):
     print(body["accessToken"])
 
 
+def cmd_login_refused(args):
+    email, password = args
+    status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
+    if status != 403 or not isinstance(body, dict) or body.get("error") != "administrator_required":
+        fail(f"login {email} at {os.environ['WEBMAIL_HOST']}: want 403 administrator_required, got {status} {body}")
+    print(f"{email} refused at {os.environ['WEBMAIL_HOST']}: 403 administrator_required")
+
+
+def cmd_title(args):
+    url, want = args
+    with urllib.request.urlopen(url, context=context(), timeout=30) as response:
+        page = response.read().decode()
+    found = re.search(r"<title>(.*?)</title>", page, re.S)
+    got = found.group(1).strip() if found else None
+    if got != want:
+        fail(f"{url}: title {got!r}, want {want!r}")
+    print(f"{url}: {got}")
+
+
 def cmd_add_mailbox(args):
     token, address, password = args
     status, body = api("POST", "/api/v1/admin/mailboxes", token, {"address": address, "password": password})
@@ -195,6 +216,8 @@ COMMANDS = {
     "fetch": cmd_fetch,
     "wait-https": cmd_wait_https,
     "login": cmd_login,
+    "login-refused": cmd_login_refused,
+    "title": cmd_title,
     "add-mailbox": cmd_add_mailbox,
     "mailboxes": cmd_mailboxes,
     "send": cmd_send,
