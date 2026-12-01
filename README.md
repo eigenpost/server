@@ -11,14 +11,21 @@ On a server with a public address, Docker (or rootful Podman) and a domain you c
 sh install.sh
 ```
 
-It asks for the mail domain, the mail server's host name (`mail.<domain>` by default), the
-administrator's address and the admin app's host names (`admin.<domain>` by default; any names, on any
-domain), or takes them as flags (`--domain`, `--mail-host`, `--admin`, `--admin-host` once per host,
-`--yes`; see `sh install.sh --help`). Everything goes into `/opt/imapio` (`--dir` to change it).
+It asks two things, the mail domain and the mail server's host name (`mail.<domain>` by default), or
+takes them as flags (`--domain`, `--mail-host`, `--yes`; see `sh install.sh --help`). Everything goes
+into `/opt/imapio` (`--dir` to change it).
 
-At the end it prints the DNS records to set, the webmail's and the admin app's addresses and the
-administrator's one-time password. Once the records are set, the webmail answers at
-`https://<mail host>` and the admin app, for administrators only, at each admin host.
+At the end it prints the DNS records to set and a setup link, `https://<mail host>/setup?code=…`. Once
+the records are set, open it: the browser does the rest, the first administrator's mailbox, who may sign
+in, the admin app's addresses (any names, on any domain; mox gets their certificates) and the brand. The
+code works for that one setup and stops when setup finishes; a restart of the webmail replaces it, and
+running the install again prints the current one. From then on the webmail answers at
+`https://<mail host>` and the admin app, for administrators only, at its addresses; more are added there,
+under Settings.
+
+For an unattended install, `--admin alice@example.com` names the first administrator outright: the
+install makes the mailbox, prints its one-time password, gives the admin app `admin.<domain>` (or the
+`--admin-host` names, once per host), and there is no browser setup.
 
 Limits, stated plainly:
 
@@ -32,22 +39,26 @@ Limits, stated plainly:
 
 ## Upgrade
 
-Run `install.sh` again from a newer release. It pulls the versions that release pins and restarts; every
-file it generated before stays as it is. To add an admin host, run it again with `--admin-host`; the
-hosts already there stay. Then set the new host's record, which it prints with the others.
+Run `install.sh` again from a newer release. It asks nothing, pulls the versions that release pins and
+restarts; every file it generated before stays as it is. It prints the records again, the admin app's
+addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
+on a re-run adds a host to those already there.
 
 ## Test
 
 `make test` runs the install end to end on a simulated internet in containers: a DNS server, Let's
 Encrypt's test CA (Pebble), two fresh servers each running `install.sh` (`example.com` under test and
-`example.org` as someone else's mailbox), and a mail client. The server under test has two admin hosts,
-`admin.example.com` and `manage.example.net` on a domain of its own. The test sets the printed records,
-checks that each host gets a certificate and the right app (by the page's title), signs in as the
-administrator on an admin host and adds a mailbox through the admin API there, checks that the new
-mailbox's person is refused on the admin hosts, sends mail both ways and checks DKIM, SPF and DMARC,
-re-runs the install and checks nothing was lost, re-runs it once more to add a third admin host, then
-tears it all down. It needs the webmail
-image: `make webmail-image WEBMAIL_SRC=../imapio`.
+`example.org` as someone else's mailbox, installed unattended with `--admin`), and a mail client. The
+test sets the printed records and checks that each host gets a certificate and the right app (by the
+page's title). It then sets the server under test up through its printed link as a browser would:
+setup refuses without the code, takes it, connects the bundled server, creates the first administrator,
+sets who may sign in and two admin hosts, `admin.example.com` and `manage.example.net` on a domain of
+its own, which get their certificates through mox and serve the admin app, and finishes; the code then
+answers 404. It signs in as the administrator on an admin host and adds a mailbox through the admin
+API there, checks that the new mailbox's person is refused on the admin hosts, sends mail both ways and
+checks DKIM, SPF and DMARC, re-runs the install and checks nothing was lost and no code is printed,
+re-runs the unattended one to add an admin host, then tears it all down. It needs the webmail image
+built from the webmail's current branch: `make webmail-image WEBMAIL_SRC=../imapio`.
 
 `make lint` runs shellcheck.
 
@@ -91,19 +102,31 @@ before the first certificate arrives.
 `quickstart` checks the real internet (DNSSEC resolver, port 25 to a big provider, domain age) and failed
 in a container. The install writes `mox.conf` and `domains.conf` itself, shaped like quickstart's and
 like the dashboard's domains: two RSA DKIM keys from `mox dkim genrsa` (one signs, one is a spare),
-DMARC and TLS reports to the domain's `postmaster@` account, MTA-STS in enforce mode. The first mailbox
-is written into `domains.conf` without mox's `NoCustomPassword`, so its person can change their
-password in the webmail; its password is set with `mox setaccountpassword` once mox runs.
+DMARC and TLS reports to the domain's `postmaster@` account, MTA-STS in enforce mode. With `--admin`,
+the first mailbox is written into `domains.conf` without mox's `NoCustomPassword`, so its person can
+change their password in the webmail; its password is set with `mox setaccountpassword` once mox runs.
 
 ### The admin password
 
 One random password in two forms: the webmail reads it in plain from `config/mox-admin-password` (only
 the webmail's user can read it), and mox reads its bcrypt hash, written by `mox setadminpassword`.
 
-### The first administrator
+### The first administrator, set up in the browser
 
-The administrator's address goes to the webmail as `IMAPIO_BOOTSTRAP_ADMIN_EMAIL`; the webmail makes
-it administrator at its first sign-in.
+The install names no administrator. On its first start the webmail finds no one, writes a one-time
+code to its keys folder (`keys/setup-code`, readable by root and the webmail only) and its log, and
+serves only setup until it finishes. The install asks the webmail whether setup is still to do and, if
+so, prints the link with that code. Setup then makes the first mailbox on mox, and the admin hosts go
+into mox's web server as copies of the install's `imapio` forward for the mail host, which is why the
+install always writes that forward.
+
+With `--admin`, the address goes to the webmail as `IMAPIO_BOOTSTRAP_ADMIN_EMAIL`, which skips setup;
+the webmail makes that person administrator at their first sign-in.
+
+### Keys
+
+The webmail makes its keyset (`keys/keyset.json`) at its first start; the folder is writable for it so
+the admin app can rotate them. `docker compose run --rm keys …` keeps working.
 
 ### What a re-run changes
 
@@ -111,8 +134,9 @@ Only the image lines of `.env` (the versions are the bundle's) and `compose.yaml
 file), and, when `--admin-host` names a new host, the admin hosts in `.env`, `admin.hosts` in
 `config/imapio.yaml` and a new handler in mox's `domains.conf`; the webmail then restarts to read it.
 Every other file is written only when it is missing: `.env`'s secrets, mox's configuration and
-keys, the webmail's operator file and keyset. A marker keeps the first mailbox's password from being
-set twice.
+keys, the webmail's operator file. A marker keeps an unattended install's first mailbox password from
+being set twice. Admin hosts set in the admin app live in mox's `domains.conf` and the webmail's
+database; a re-run reads them from `domains.conf` to print their records.
 
 ### Trusting a test CA
 

@@ -3,10 +3,15 @@
 # mox owns ports 80 and 443 itself, gets its certificates over ACME, and forwards the mail host's web
 # requests to the webmail on the loopback interface.
 #
-# Run as root. Answers come from flags or, on a terminal, from questions:
-#   sh install.sh --domain example.com --admin alice@example.com [--mail-host mail.example.com]
-#                 [--admin-host admin.example.com]... [--dir /opt/imapio] [--ip 192.0.2.10]
-#                 [--public-ip 198.51.100.7] [--yes]
+# Run as root. It asks two things, the mail domain and the mail host, or takes them as flags:
+#   sh install.sh --domain example.com [--mail-host mail.example.com] [--dir /opt/imapio]
+#                 [--ip 192.0.2.10] [--public-ip 198.51.100.7] [--yes]
+# At the end it prints the DNS records and a one-time setup link; the browser does the rest (the first
+# administrator, who may sign in, the admin app's addresses).
+#
+# An unattended install names the administrator and the admin app's hosts outright and skips the
+# browser setup:
+#   sh install.sh --yes --domain example.com --admin alice@example.com [--admin-host admin.example.com]...
 #
 # Running it again upgrades: it pulls the versions this script pins and restarts, and keeps every file it
 # generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a re-run is
@@ -53,19 +58,24 @@ die() {
 
 usage() {
 	cat <<'EOF'
-Usage: install.sh [--domain example.com] [--admin alice@example.com] [--mail-host mail.example.com]
-                  [--admin-host admin.example.com]... [--dir /opt/imapio] [--ip ADDRESS[,ADDRESS]]
-                  [--public-ip ADDRESS] [--yes]
+Usage: install.sh [--domain example.com] [--mail-host mail.example.com] [--dir /opt/imapio]
+                  [--ip ADDRESS[,ADDRESS]] [--public-ip ADDRESS] [--yes]
+                  [--admin alice@example.com] [--admin-host admin.example.com]...
 
   --domain      the first mail domain
-  --admin       the administrator's address in that domain; it becomes the first mailbox
   --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
-  --admin-host  a host name for the admin app, on any domain (default admin.<domain>); repeat for more.
-                On a re-run, each one given is added to those already there
   --dir         where everything is kept (default /opt/imapio)
   --ip          the addresses mox listens on for the internet (default: this server's outgoing ones)
   --public-ip   the public address, when the server sits behind a one-to-one NAT
   --yes         never ask; fail when an answer is missing
+
+Without --admin, the install prints a one-time setup link, and the first administrator, who may sign in
+and the admin app's addresses are set in the browser. For an unattended install:
+
+  --admin       the administrator's address in the domain; it becomes the first mailbox, with a
+                password printed once, and the browser setup is skipped. A new install only
+  --admin-host  a host name for the admin app, on any domain (with --admin, default admin.<domain>);
+                repeat for more. On a re-run, each one given is added to those already there
 EOF
 }
 
@@ -112,6 +122,10 @@ env_value() {
 	sed -n "s/^$1=//p" "$DIR/.env" | tail -n 1
 }
 
+# The administrator is named only by --admin, on a new install; a re-run reads the one named then.
+if [ -n "$ADMIN" ] && [ -f "$DIR/.env" ] && [ -z "$(env_value IMAPIO_BOOTSTRAP_ADMIN_EMAIL)" ]; then
+	die "--admin names the administrator of a new install; add administrators in the admin app"
+fi
 [ -n "$DOMAIN" ] || DOMAIN=$(env_value IMAPIO_DOMAIN)
 [ -n "$MAIL_HOST" ] || MAIL_HOST=$(env_value IMAPIO_MAIL_HOST)
 [ -n "$ADMIN" ] || ADMIN=$(env_value IMAPIO_BOOTSTRAP_ADMIN_EMAIL)
@@ -136,11 +150,12 @@ ask() {
 
 [ -n "$DOMAIN" ] || DOMAIN=$(ask "Mail domain (example.com)" "")
 [ -n "$MAIL_HOST" ] || MAIL_HOST=$(ask "Mail server host name" "mail.$DOMAIN")
-[ -n "$ADMIN" ] || ADMIN=$(ask "Administrator's address" "")
-# The admin app's hosts: those of earlier runs, then any new ones. Asked only on the first run.
+# The admin app's hosts given to the install: those of earlier runs, then any new ones. Without them
+# the admin app's addresses are set in the admin app. An unattended install with an administrator
+# gets admin.<domain> when it names none.
 KEPT_ADMIN_HOSTS=$(env_value IMAPIO_ADMIN_HOSTS | tr ',' ' ')
-if [ -z "$KEPT_ADMIN_HOSTS" ] && [ -z "$(printf '%s' "$ADMIN_HOSTS" | tr -d ' ')" ]; then
-	ADMIN_HOSTS=$(ask "Admin app host names, separated by spaces" "admin.$DOMAIN")
+if [ -n "$ADMIN" ] && ! [ -f "$DIR/.env" ] && [ -z "$(printf '%s' "$ADMIN_HOSTS" | tr -d ' ')" ]; then
+	ADMIN_HOSTS="admin.$DOMAIN"
 fi
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
@@ -169,14 +184,15 @@ for host in $KEPT_ADMIN_HOSTS $ADMIN_HOSTS; do
 	esac
 done
 ADMIN_HOSTS=$merged
-case $ADMIN in
-*@"$DOMAIN") ;;
-*) die "the administrator's address must be in $DOMAIN: $ADMIN" ;;
-esac
-ADMIN_LOCAL=${ADMIN%@*}
-case $ADMIN_LOCAL in
-"" | *[!a-z0-9._+-]*) die "not a mailbox address: $ADMIN" ;;
-esac
+if [ -n "$ADMIN" ]; then
+	case $ADMIN in
+	*@"$DOMAIN") ;;
+	*) die "the administrator's address must be in $DOMAIN: $ADMIN" ;;
+	esac
+	case ${ADMIN%@*} in
+	"" | *[!a-z0-9._+-]*) die "not a mailbox address: $ADMIN" ;;
+	esac
+fi
 POSTMASTER=postmaster@$DOMAIN
 
 # The addresses mox listens on for the internet: the source address of the default routes. The
@@ -200,8 +216,8 @@ is_private() {
 
 say "Domain:         $DOMAIN"
 say "Mail host:      $MAIL_HOST"
-say "Administrator:  $ADMIN"
-say "Admin app:      $ADMIN_HOSTS"
+say "Administrator:  ${ADMIN:-set up in the browser}"
+say "Admin app:      ${ADMIN_HOSTS:-set up in the browser}"
 say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
 say "Folder:         $DIR"
 say "Engine:         $ENGINE"
@@ -244,7 +260,6 @@ POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN
 IMAPIO_DOMAIN=$DOMAIN
 IMAPIO_MAIL_HOST=$MAIL_HOST
 IMAPIO_ADMIN_HOSTS=$(printf '%s' "$ADMIN_HOSTS" | tr ' ' ',')
-IMAPIO_BOOTSTRAP_ADMIN_EMAIL=$ADMIN
 IMAPIO_IPS=$IPS
 IMAPIO_PUBLIC_IP=$PUBLIC_IP
 
@@ -252,6 +267,10 @@ POSTGRES_PASSWORD=$db_password
 IMAPIO_DATABASE_URL=postgres://imapio:$db_password@127.0.0.1:5432/imapio?sslmode=disable
 IMAPIO_MASTER_KEY=$master_key
 EOF
+	# Naming the administrator outright tells the webmail to skip the browser setup.
+	if [ -n "$ADMIN" ]; then
+		printf '\n# The first administrator, named by --admin; the browser setup is skipped.\nIMAPIO_BOOTSTRAP_ADMIN_EMAIL=%s\n' "$ADMIN" >>"$DIR/.env"
+	fi
 	say "$DIR/.env written"
 fi
 
@@ -343,7 +362,7 @@ else
 		say "ACME:"
 		say "${T}acme:"
 		say "${T}${T}DirectoryURL: $ACME_DIRECTORY"
-		say "${T}${T}ContactEmail: $ADMIN"
+		say "${T}${T}ContactEmail: ${ADMIN:-$POSTMASTER}"
 		say "Listeners:"
 		say "${T}public:"
 		say "${T}${T}IPs:"
@@ -469,7 +488,7 @@ else
 		say "${T}${T}${T}Mailbox: TLSRPT"
 		say "Accounts:"
 		account "$POSTMASTER"
-		[ "$ADMIN" = "$POSTMASTER" ] || account "$ADMIN"
+		if [ -n "$ADMIN" ] && [ "$ADMIN" != "$POSTMASTER" ]; then account "$ADMIN"; fi
 		say "# The mail host's and the admin hosts' web requests go to the webmail, which tells the apps"
 		say "# apart by host; mox answers ACME, MTA-STS and autoconfig itself, before these handlers."
 		say "WebHandlers:"
@@ -510,7 +529,7 @@ config_changed=
 if [ -f "$DIR/config/imapio.yaml" ]; then
 	say "imapio.yaml kept"
 	# A host added on this run goes into the admin app's list, the only line a re-run may change.
-	if ! grep -qxF "  hosts: [$hosts_yaml]" "$DIR/config/imapio.yaml"; then
+	if [ -n "$ADMIN_HOSTS" ] && ! grep -qxF "  hosts: [$hosts_yaml]" "$DIR/config/imapio.yaml"; then
 		if grep -q '^admin:$' "$DIR/config/imapio.yaml"; then
 			sed -i "/^admin:\$/,/^[^ ]/ s|^  hosts: .*|  hosts: [$hosts_yaml]|" "$DIR/config/imapio.yaml"
 		else
@@ -541,23 +560,21 @@ bundled:
   admin: "http://$MAIL_HOST:1080/admin/"
   adminPasswordFile: mox-admin-password
 
-# The admin app's addresses: the dashboard, for administrators only. Any host names, on any domain.
-admin:
-  hosts: [$hosts_yaml]
-
 # mox forwards the web requests from loopback and passes the client's address along.
 trustProxy: ["127.0.0.1/32"]
 EOF
+	if [ -n "$ADMIN_HOSTS" ]; then
+		cat >>"$DIR/config/imapio.yaml" <<EOF
+
+# The admin app's addresses: the dashboard, for administrators only. Any host names, on any domain.
+# Once they are changed in the admin app, its list wins.
+admin:
+  hosts: [$hosts_yaml]
+EOF
+	fi
 	chown 65532:65532 "$DIR/config/imapio.yaml"
 	chmod 400 "$DIR/config/imapio.yaml"
 	say "imapio.yaml written"
-fi
-
-if [ -f "$DIR/keys/keyset.json" ]; then
-	say "keyset kept"
-else
-	compose run --rm --no-deps -T keys init --out /etc/imapio-keys/keyset.json >/dev/null
-	say "keyset written"
 fi
 
 # --- Start ----------------------------------------------------------------------------------------
@@ -585,14 +602,32 @@ if [ -n "$config_changed" ]; then
 fi
 say "mox and the webmail are running"
 
-# The first mailbox's password: set once, shown once, never stored here.
+# The first mailbox's password, for an administrator named outright: set once, shown once, never
+# stored here.
 first_password=
-if ! [ -f "$DIR/.first-mailbox" ]; then
+if [ -n "$ADMIN" ] && ! [ -f "$DIR/.first-mailbox" ]; then
 	first_password=$(rand_hex 12)
 	printf '%s\n' "$first_password" | compose exec -T mox mox setaccountpassword "$ADMIN" >/dev/null
 	date -u >"$DIR/.first-mailbox"
 	say "Password set for $ADMIN"
 fi
+
+# Whether the browser setup is still to do, as the webmail says. It writes a new one-time code to its
+# keys folder at every start until setup finishes, and removes it then; it answers only once that is
+# done, so the file read after this is the running webmail's.
+setup_state=$(compose exec -T mox wget -q -O - http://127.0.0.1:8090/api/v1/setup 2>/dev/null) ||
+	die "the webmail did not say whether setup is done; see: $ENGINE compose -f $DIR/compose.yaml logs backend"
+setup_code=
+case $setup_state in
+*'"needed":true'*)
+	[ -s "$DIR/keys/setup-code" ] ||
+		die "the webmail wrote no setup code; it is in its log: $ENGINE compose -f $DIR/compose.yaml logs backend"
+	setup_code=$(tr -d '[:space:]' <"$DIR/keys/setup-code")
+	;;
+esac
+
+# The admin app's hosts as mox serves them: the install's, and those set in the admin app since.
+WEB_ADMIN_HOSTS=$(sed -n 's/^[[:space:]]*LogName: imapio-admin-//p' "$MOXCONF/domains.conf" | tr '\n' ' ')
 
 # --- What to do next ------------------------------------------------------------------------------
 
@@ -601,7 +636,7 @@ say "Set these at your DNS provider. Reverse DNS (PTR) of each address must be $
 say "provider sets that, not your DNS provider."
 say ""
 say "BEGIN DNS RECORDS"
-for host in "$MAIL_HOST" $ADMIN_HOSTS; do
+for host in "$MAIL_HOST" $WEB_ADMIN_HOSTS; do
 	for ip in ${PUBLIC_IP:-$IPS}; do
 		case $ip in
 		*:*) say "$host.                    AAAA $ip" ;;
@@ -615,11 +650,19 @@ say "END DNS RECORDS"
 
 step "Done"
 say "Webmail:        https://$MAIL_HOST (once the records are set)"
-for host in $ADMIN_HOSTS; do say "Admin app:      https://$host"; done
-say "Administrator:  $ADMIN"
-if [ -n "$first_password" ]; then
-	say "Password:       $first_password"
-	say "This password is shown only now. Sign in and change it in Settings."
+for host in $WEB_ADMIN_HOSTS; do say "Admin app:      https://$host"; done
+if [ -n "$setup_code" ]; then
+	say "Set up:         https://$MAIL_HOST/setup?code=$setup_code"
+	say "Open it once the records are set. The link is for one setup: it stops working when setup is"
+	say "finished, and a restart replaces its code (run install.sh again to see the new one)."
+elif [ -n "$ADMIN" ]; then
+	say "Administrator:  $ADMIN"
+	if [ -n "$first_password" ]; then
+		say "Password:       $first_password"
+		say "This password is shown only now. Sign in and change it in Settings."
+	else
+		say "Password:       unchanged"
+	fi
 else
-	say "Password:       unchanged"
+	say "Setup is finished. Administrators sign in to the admin app with their mailbox address."
 fi

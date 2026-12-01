@@ -1,8 +1,10 @@
 #!/bin/sh
 # Proves install.sh end to end on a simulated internet (test/compose.yaml): two fresh servers install
-# from nothing, their printed records go into the DNS, Pebble issues the certificates, the administrator
-# adds a mailbox through the dashboard's API, mail goes out and comes back signed, and a second run of
-# the install upgrades without losing anything. Everything is torn down at the end; KEEP=1 keeps it.
+# from nothing, their printed records go into the DNS, Pebble issues the certificates, the server under
+# test is set up through its printed setup link as a browser would (the first administrator, who may sign
+# in, the admin app's addresses), the administrator adds a mailbox through the dashboard's API, mail goes
+# out and comes back signed, and a second run of the install upgrades without losing anything. The other
+# server installs unattended, with --admin. Everything is torn down at the end; KEEP=1 keeps it.
 #
 # Needs Docker with the compose plugin, and the webmail image in $WEBMAIL_IMAGE (default
 # imapio-webmail:dev; `make webmail-image` builds it). Internet is needed only to pull missing images.
@@ -202,21 +204,33 @@ set_server_records() {
 	write_zone example.net
 }
 password() { sed -n 's/^Password: *//p' "$1"; }
+setup_code() { sed -n 's|^Set up: *https://mail\.example\.com/setup?code=||p' "$1"; }
+# Adds name $1 with address $2 to zone $3's records, as the operator does for an admin host.
+add_record() {
+	printf '%s. IN A %s\n' "$1" "$2" >>"$WORK/zones/$3.records"
+	write_zone "$3"
+}
 
-log "Installing example.org on the outside server"
+log "Installing example.org on the outside server, unattended"
 install outside 1 192.0.2.10 --domain example.org --admin bob@example.org
 grep -q 'Outbound port 25: BLOCKED' "$WORK/outside-1.log" || die "a closed port 25 was not reported"
-pass "outside installed; closed port 25 reported and not fatal"
+BOB_PASSWORD=$(password "$WORK/outside-1.log")
+[ -n "$BOB_PASSWORD" ] || die "no one-time password printed for --admin"
+! grep -q 'setup?code=' "$WORK/outside-1.log" || die "an unattended install printed a setup link"
+pass "outside installed with --admin: one-time password, no setup link; closed port 25 reported and not fatal"
 
-log "Installing example.com on the server under test"
-install server 1 192.0.2.20 --domain example.com --admin admin@example.com \
-	--admin-host admin.example.com --admin-host manage.example.net
+log "Installing example.com on the server under test, with only its domain"
+install server 1 192.0.2.20 --domain example.com
 grep -q 'Outbound port 25: open' "$WORK/server-1.log" || die "the open port 25 was not found"
 grep -q 'Reverse DNS of 192.0.2.10: mail.example.com (matches)' "$WORK/server-1.log" || die "reverse DNS not checked"
-ADMIN_PASSWORD=$(password "$WORK/server-1.log")
-BOB_PASSWORD=$(password "$WORK/outside-1.log")
-if [ -z "$ADMIN_PASSWORD" ] || [ -z "$BOB_PASSWORD" ]; then die "no one-time password printed"; fi
-pass "server installed; port 25 and reverse DNS reported; one-time password printed"
+SETUP_CODE=$(setup_code "$WORK/server-1.log")
+[ -n "$SETUP_CODE" ] || die "no setup link printed"
+[ -z "$(password "$WORK/server-1.log")" ] || die "a password was printed without --admin"
+sim exec -T server sh -c '! grep -q "^IMAPIO_BOOTSTRAP_ADMIN_EMAIL=" /opt/imapio/.env' ||
+	die "the install named an administrator without --admin"
+[ "$(sim exec -T server cat /opt/imapio/keys/setup-code | tr -d '[:space:]')" = "$SETUP_CODE" ] ||
+	die "the printed code is not the webmail's"
+pass "server installed from its domain alone; port 25 and reverse DNS reported; setup link printed"
 
 # --- 2. The printed records, and certificates -----------------------------------------------------
 
@@ -224,10 +238,9 @@ log "Setting the printed records"
 set_server_records "$WORK/server-1.log"
 records "$WORK/outside-1.log" >"$WORK/zones/example.org.records"
 grep -q '_domainkey.example.com.' "$WORK/zones/example.com.records" || die "no DKIM record printed"
-grep -q '^manage.example.net. .* A 192.0.2.10' "$WORK/zones/example.net.records" || die "no record for the admin host"
 write_zone example.org
 await_dns mta-sts.example.com 192.0.2.10
-await_dns manage.example.net 192.0.2.10
+await_dns admin.example.org 192.0.2.20
 await_dns mta-sts.example.org 192.0.2.20
 pass "records from mox set in DNS"
 
@@ -235,23 +248,56 @@ log "Waiting for certificates from Pebble"
 client wait-https \
 	https://mail.example.com/healthz https://mta-sts.example.com/.well-known/mta-sts.txt \
 	https://mail.example.org/healthz https://mta-sts.example.org/.well-known/mta-sts.txt \
-	https://admin.example.com/healthz https://manage.example.net/healthz
-pass "certificates issued for the mail and admin hosts; the backend answers over HTTPS through mox"
+	https://admin.example.org/healthz
+pass "certificates issued for the mail hosts and the unattended admin host; the backend answers over HTTPS"
 
 log "Checking which app each host serves"
-client title https://mail.example.com/ "Imapio"
-client title https://admin.example.com/ "Imapio administration"
-client title https://manage.example.net/ "Imapio administration"
-pass "the webmail host serves the webmail; both admin hosts serve the admin app"
+client title https://mail.example.org/ "Imapio"
+client title https://admin.example.org/ "Imapio administration"
+# Until setup finishes, every host opens the admin app's setup.
+client title "https://mail.example.com/setup?code=$SETUP_CODE" "Imapio administration"
+pass "the setup link opens the admin app; the unattended install serves the webmail and the admin app"
 
 log "Checking that only mox faces the network"
 # The admin and account interfaces, plain IMAP and submission, the webmail and the database.
 client closed mail.example.com 1080 143 587 8090 5432
 pass "admin interface, plain mail ports, webmail and database closed from outside"
 
+# --- 3. Setup in the browser ----------------------------------------------------------------------
+
+log "Setting up through the link, as a browser does"
+client setup-refused
+ADMIN_PASSWORD=sim-$(date +%s)-admin
+TOKEN=$(client setup "$SETUP_CODE" admin@example.com "$ADMIN_PASSWORD")
+client setup-step signin
+client put-setting "$TOKEN" signIn '{"allow": ["example.com"], "block": []}'
+client setup-step hosts
+client put-setting "$TOKEN" adminHosts '{"hosts": ["admin.example.com", "manage.example.net"]}'
+client setup-step brand
+pass "setup refused without the code; code, bundled server, first administrator, sign-in and admin hosts set"
+
+log "The admin hosts set in setup get their records, certificates and the admin app"
+add_record admin.example.com 192.0.2.10 example.com
+add_record manage.example.net 192.0.2.10 example.net
+await_dns admin.example.com 192.0.2.10
+await_dns manage.example.net 192.0.2.10
+client wait-https https://admin.example.com/healthz https://manage.example.net/healthz
+client title https://admin.example.com/ "Imapio administration"
+client title https://manage.example.net/ "Imapio administration"
+pass "admin.example.com and manage.example.net got certificates through mox and serve the admin app"
+
+log "Finishing setup"
+client finish-setup "$TOKEN"
+client setup-closed "$SETUP_CODE"
+sim exec -T server sh -c '! test -e /opt/imapio/keys/setup-code' || die "the setup code file outlived setup"
+client title https://mail.example.com/ "Imapio"
+client title https://admin.example.com/ "Imapio administration"
+pass "setup finished: the code answers 404, its file is gone, the mail host serves the webmail again"
+
 # --- 3 and 4. The dashboard -----------------------------------------------------------------------
 
 log "Signing in as the administrator on an admin host and adding alice@example.com"
+# The access token from setup is the mail host's; an administrator signs in at the admin host.
 TOKEN=$(client_at admin.example.com login admin@example.com "$ADMIN_PASSWORD")
 ALICE_PASSWORD=sim-$(date +%s)-alice
 client_at admin.example.com add-mailbox "$TOKEN" alice@example.com "$ALICE_PASSWORD"
@@ -281,9 +327,9 @@ pass "mail in arrived with DKIM, SPF and DMARC passing"
 
 # --- 7. Upgrade -----------------------------------------------------------------------------------
 
-# Every file the install generated, the database excepted: mox's domains.conf changed when alice was
-# added, and must not change again now.
-GENERATED='.env .first-mailbox config/imapio.yaml config/mox-admin-password keys/keyset.json mox/config/mox.conf mox/config/domains.conf mox/config/adminpasswd mox/config/dkim/*'
+# Every file the install generated, the database excepted: mox's domains.conf changed when alice and
+# the admin hosts were added, and must not change again now.
+GENERATED='.env config/imapio.yaml config/mox-admin-password keys/keyset.json mox/config/mox.conf mox/config/domains.conf mox/config/adminpasswd mox/config/dkim/*'
 fingerprint() { sim exec -T server sh -c "cd /opt/imapio && sha256sum $GENERATED"; }
 
 log "Running the install again (the upgrade)"
@@ -291,26 +337,33 @@ fingerprint >"$WORK/before.sum"
 install server 2 192.0.2.20
 fingerprint >"$WORK/after.sum"
 diff "$WORK/before.sum" "$WORK/after.sum" || die "the upgrade rewrote generated files"
-grep -q '^Password: *unchanged' "$WORK/server-2.log" || die "the upgrade changed the administrator's password"
-pass "upgrade kept every generated file"
+! grep -q 'setup?code=' "$WORK/server-2.log" || die "the upgrade printed a setup code after setup"
+grep -q '^Setup is finished' "$WORK/server-2.log" || die "the upgrade did not say how to sign in"
+grep -q '^Admin app: *https://manage.example.net$' "$WORK/server-2.log" || die "the upgrade lost the admin hosts"
+pass "upgrade kept every generated file; no setup code printed; sign-in and the admin hosts shown"
 
+# The upgrade's records include the admin hosts set in the admin app, so setting them keeps them.
+set_server_records "$WORK/server-2.log"
+await_dns manage.example.net 192.0.2.10
 TOKEN=$(client_at manage.example.net login admin@example.com "$ADMIN_PASSWORD")
 client_at manage.example.net mailboxes "$TOKEN" example.com | grep -qx alice@example.com ||
 	die "alice is gone after the upgrade"
 client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "$IN_SUBJECT"
+client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
 pass "after the upgrade: administrator still administrator, alice and her mail still there"
 
-log "Running the install again with one more admin host"
-install server 3 192.0.2.20 --admin-host console.example.net
-sim exec -T server grep -qF '"console.example.net"' /opt/imapio/config/imapio.yaml ||
+log "Running the unattended install again with one more admin host"
+install outside 2 192.0.2.10 --admin-host console.example.org
+sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/imapio.yaml ||
 	die "the new admin host is not in imapio.yaml"
-grep -q '^Password: *unchanged' "$WORK/server-3.log" || die "adding an admin host changed the password"
-set_server_records "$WORK/server-3.log"
-await_dns console.example.net 192.0.2.10
-client wait-https https://console.example.net/healthz
-client title https://console.example.net/ "Imapio administration"
-client title https://admin.example.com/ "Imapio administration"
-client_at console.example.net login-refused alice@example.com "$ALICE_PASSWORD"
+grep -q '^Password: *unchanged' "$WORK/outside-2.log" || die "adding an admin host changed the password"
+records "$WORK/outside-2.log" >"$WORK/zones/example.org.records"
+write_zone example.org
+await_dns console.example.org 192.0.2.20
+client wait-https https://console.example.org/healthz
+client title https://console.example.org/ "Imapio administration"
+client title https://admin.example.org/ "Imapio administration"
+client_at console.example.org login bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "an admin host added on a re-run gets its record, certificate and the admin app; the others stay"
 
 # --- The admin secret never shows -----------------------------------------------------------------

@@ -10,6 +10,13 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
     client.py title URL TITLE                           require the page's <title> to be TITLE
     client.py add-mailbox TOKEN ADDRESS PASSWORD        add a mailbox through the admin API
     client.py mailboxes TOKEN DOMAIN                    print the domain's mailboxes
+    client.py setup-refused                             require setup to be open and refuse without the code
+    client.py setup CODE ADDRESS PASSWORD               give the code, choose the bundled server and create
+                                                        the first administrator; print an access token
+    client.py setup-step STEP                           require setup to be at STEP
+    client.py put-setting TOKEN KEY JSON                set an admin app setting
+    client.py finish-setup TOKEN                        end setup
+    client.py setup-closed CODE                         require setup to be over and the code to answer 404
     client.py send HOST USER PASSWORD TO SUBJECT        send over submission (465)
     client.py closed HOST PORT...                       fail if any port answers from outside
     client.py expect HOST USER PASSWORD SUBJECT [FROM_DOMAIN]
@@ -28,6 +35,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 from email.message import EmailMessage
 from email.parser import BytesHeaderParser
 
@@ -43,6 +51,19 @@ def fail(message):
     sys.exit(1)
 
 
+# Keeps cookies across the calls of one command, as a browser does: setup's code cookie.
+_opener = None
+
+
+def opener():
+    global _opener
+    if _opener is None:
+        _opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context()), urllib.request.HTTPCookieProcessor(CookieJar())
+        )
+    return _opener
+
+
 def api(method, path, token=None, body=None):
     """Calls the webmail's API at https://$WEBMAIL_HOST and returns (status, decoded JSON or None)."""
     url = f"https://{os.environ['WEBMAIL_HOST']}{path}"
@@ -52,7 +73,7 @@ def api(method, path, token=None, body=None):
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(request, context=context(), timeout=30) as response:
+        with opener().open(request, timeout=30) as response:
             raw = response.read()
             return response.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
@@ -145,6 +166,81 @@ def cmd_mailboxes(args):
         print(mailbox["address"])
 
 
+def require(what, got, status, error=None):
+    """Fails unless the answer (status, body) has the status and, when given, the error code."""
+    code, body = got
+    if code != status or (error and (not isinstance(body, dict) or body.get("error") != error)):
+        want = f"{status} {error}" if error else str(status)
+        fail(f"{what}: want {want}, got {code} {body}")
+    return body
+
+
+def setup_state():
+    return require("GET /api/v1/setup", api("GET", "/api/v1/setup"), 200)
+
+
+def cmd_setup_refused(args):
+    state = setup_state()
+    if state.get("needed") is not True or state.get("step") != "code" or state.get("bundled") is not True:
+        fail(f"setup before the code: {state}")
+    require("server without the code", api("POST", "/api/v1/setup/server", body={"kind": "bundled"}), 403,
+            "setup_code_invalid")
+    require("administrator without the code",
+            api("POST", "/api/v1/setup/administrator", body={"address": "x@example.com", "password": "x"}), 403,
+            "setup_code_invalid")
+    require("a wrong code", api("POST", "/api/v1/setup/code", body={"code": "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA"}), 403,
+            "setup_code_invalid")
+    require("setup finish without a session", api("POST", "/api/v1/admin/setup/finish"), 401)
+    print("setup open at step code; server, administrator and a wrong code refused with 403 setup_code_invalid")
+
+
+def cmd_setup(args):
+    code, address, password = args
+    # As the page takes it from ?code=: case and dashes don't matter.
+    require("the code", api("POST", "/api/v1/setup/code", body={"code": code.lower()}), 204)
+    state = setup_state()
+    if state.get("step") != "server":
+        fail(f"after the code: {state}")
+    server = require("the bundled server", api("POST", "/api/v1/setup/server", body={"kind": "bundled"}), 200)
+    print(f"server: {json.dumps(server)}", file=sys.stderr)
+    body = require("the first administrator",
+                   api("POST", "/api/v1/setup/administrator", body={"address": address, "password": password}), 200)
+    if body.get("status") != "ok" or not body.get("accessToken"):
+        fail(f"the first administrator: {body}")
+    print(body["accessToken"])
+
+
+def cmd_setup_step(args):
+    (want,) = args
+    state = setup_state()
+    if state.get("step") != want:
+        fail(f"setup at {state.get('step')!r}, want {want!r}: {state}")
+    print(f"setup at step {want}")
+
+
+def cmd_put_setting(args):
+    token, key, value = args
+    body = require(f"PUT settings/{key}", api("PUT", f"/api/v1/admin/settings/{key}", token, json.loads(value)), 200)
+    if body.get("source") != "dashboard":
+        fail(f"settings/{key}: {body}")
+    print(f"{key}: {json.dumps(body['value'])}")
+
+
+def cmd_finish_setup(args):
+    (token,) = args
+    require("setup finish", api("POST", "/api/v1/admin/setup/finish", token), 204)
+    print("setup finished")
+
+
+def cmd_setup_closed(args):
+    (code,) = args
+    state = setup_state()
+    if state.get("needed") is not False or state.get("step") != "done":
+        fail(f"setup after finishing: {state}")
+    require("the code after setup", api("POST", "/api/v1/setup/code", body={"code": code}), 404, "not_found")
+    print("setup done; the code answers 404 not_found")
+
+
 def cmd_send(args):
     host, user, password, to, subject = args
     message = EmailMessage()
@@ -220,6 +316,12 @@ COMMANDS = {
     "title": cmd_title,
     "add-mailbox": cmd_add_mailbox,
     "mailboxes": cmd_mailboxes,
+    "setup-refused": cmd_setup_refused,
+    "setup": cmd_setup,
+    "setup-step": cmd_setup_step,
+    "put-setting": cmd_put_setting,
+    "finish-setup": cmd_finish_setup,
+    "setup-closed": cmd_setup_closed,
     "send": cmd_send,
     "expect": cmd_expect,
     "closed": cmd_closed,

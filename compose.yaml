@@ -73,7 +73,8 @@ services:
       IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
       IMAPIO_ADDR: 127.0.0.1:8090
       IMAPIO_COOKIE_SECURE: "true"
-      IMAPIO_BOOTSTRAP_ADMIN_EMAIL: ${IMAPIO_BOOTSTRAP_ADMIN_EMAIL}
+      # Set only by an unattended install; the webmail then skips the browser setup.
+      IMAPIO_BOOTSTRAP_ADMIN_EMAIL: ${IMAPIO_BOOTSTRAP_ADMIN_EMAIL:-}
     volumes:
       - ./config:/etc/imapio:ro
       # Writable: the admin app rotates the keys.
