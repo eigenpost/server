@@ -63,7 +63,8 @@ port):
                                                         URL (the server's base, as http://127.0.0.1:8080)
     client.py contacts TOKEN NAME...                    require each name in the person's contacts
     client.py get-filters TOKEN                         print the filter rules as set-filters takes them
-    client.py no-filters TOKEN                          require no filter rules
+    client.py same-filters TOKEN JSON                   require these filter rules (as get-filters prints
+                                                        them), their script the active one
     client.py add-domain TOKEN DOMAIN                   add a domain through the admin API
     client.py records TOKEN DOMAIN                      print the domain's DNS records from the admin API
     client.py set-password TOKEN ADDRESS PASSWORD       set a mailbox's password through the admin API
@@ -71,7 +72,8 @@ port):
     client.py login-fails EMAIL PASSWORD                require the sign-in to fail
     client.py import TOKEN REQUEST EXPECT               start an import through the admin API and wait for
                                                         it; EXPECT maps each address to its password
-                                                        (kept or reset) and its cards copied
+                                                        (kept or reset), its cards copied and, when given,
+                                                        the least number of its Sieve scripts copied
 """
 
 import base64
@@ -838,12 +840,15 @@ def cmd_get_filters(args):
     print(json.dumps({"rules": filters_of(token)["rules"]}))
 
 
-def cmd_no_filters(args):
-    (token,) = args
-    rules = filters_of(token)["rules"]
-    if rules:
-        fail(f"filters already there: {rules}")
-    print("no filter rules")
+def cmd_same_filters(args):
+    token, rules = args
+    want = json.loads(rules)["rules"]
+    body = filters_of(token)
+    if body["rules"] != want:
+        fail(f"filter rules: {body['rules']}, want {want}")
+    if not body.get("active"):
+        fail(f"filters not active: {body}")
+    print(f"filters there and active: {[rule['name'] for rule in body['rules']]}")
 
 
 def cmd_add_domain(args):
@@ -902,8 +907,12 @@ def cmd_import(args):
             fail(f"{address}: not every message copied: {mailbox}")
         if mailbox["password"] != want["password"] or mailbox["contacts"] != want["contacts"]:
             fail(f"{address}: want {want}, got {mailbox}")
+        if "filters" in want and (mailbox["filters"] is None or mailbox["filters"] < want["filters"]
+                                  or mailbox["filtersRefused"]):
+            fail(f"{address}: want at least {want['filters']} filter scripts, got {mailbox}")
         print(f"{address}: {mailbox['copied']} of {mailbox['messages']} messages copied from "
-              f"{mailbox['folders']} folders, {mailbox['contacts']} cards, password {mailbox['password']}")
+              f"{mailbox['folders']} folders, {mailbox['contacts']} cards, {mailbox['filters']} filter scripts, "
+              f"password {mailbox['password']}")
     reset = sorted(a for a, w in expect.items() if w["password"] == "reset")
     if sorted(job["resetPasswords"]) != reset:
         fail(f"listed for reset: {job['resetPasswords']}, want {reset}")
@@ -946,7 +955,7 @@ COMMANDS = {
     "add-cards": cmd_add_cards,
     "contacts": cmd_contacts,
     "get-filters": cmd_get_filters,
-    "no-filters": cmd_no_filters,
+    "same-filters": cmd_same_filters,
     "add-domain": cmd_add_domain,
     "records": cmd_records,
     "set-password": cmd_set_password,

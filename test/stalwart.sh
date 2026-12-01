@@ -7,8 +7,9 @@
 #   stalwart.sh listeners production   its listeners as in production: mail on the public ports, its
 #                                      web interface on loopback behind the proxy, and plain IMAP and
 #                                      submission for the old webmail
-#   stalwart.sh listeners window       only plain IMAP and the web interface, both on loopback, for the
-#                                      import: every port the install's mox takes is free
+#   stalwart.sh listeners window       only plain IMAP, plain ManageSieve on 14190 and the web interface,
+#                                      all on loopback, for the import: every port the install's mox
+#                                      takes is free
 #
 # Listener changes apply at Stalwart's next start (its own reload refuses the default settings), so
 # `listeners` is followed by a restart of the container.
@@ -79,7 +80,7 @@ set_listeners() {
 	production)
 		set="$(listener smtp 0.0.0.0:25 smtp starttls),$(listener submissions 0.0.0.0:465 smtp implicit),$(listener imaps 0.0.0.0:993 imap implicit),$(listener sieve 0.0.0.0:4190 manageSieve starttls),$web,$imap,$(listener submission 0.0.0.0:1587 smtp none)"
 		;;
-	window) set="$web,$(listener imap 127.0.0.1:1143 imap none)" ;;
+	window) set="$web,$(listener imap 127.0.0.1:1143 imap none),$(listener sieve 127.0.0.1:14190 manageSieve none)" ;;
 	*)
 		echo "listeners: production or window" >&2
 		exit 2

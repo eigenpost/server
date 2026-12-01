@@ -13,8 +13,8 @@
 # the other two's mailboxes and to its own Stalwart's, which serves two domains, and a proxy holding 80
 # and 443 in front of another webmail on loopback. It moves as the production runbook says: inbound
 # stopped at Stalwart, the proxy stopped, the install with --webmail-from and the proxy's sites, the
-# second domain added and both domains' mailboxes imported from Stalwart through the admin API, the alias
-# and filters made again and the records published. Then its people sign in with the same passwords, the
+# second domain added and both domains' mailboxes imported from Stalwart through the admin API with their
+# filters, the alias made again and the records published. Then its people sign in with the same passwords, the
 # mailboxes hold what Stalwart held, mail flows for both domains, the sites work, the old webmail's data is
 # untouched; and the rollback brings mail back to Stalwart, timed.
 # Everything is torn down at the end; KEEP=1 keeps it.
@@ -509,7 +509,7 @@ pass "the re-run changed www.example.org's redirect to a page and added old.exam
 # with two domains, and a proxy holding 80 and 443 in front of another webmail on loopback. The window
 # then follows the production runbook in order: inbound stopped at Stalwart, the proxy stopped, the
 # install with --webmail-from and the sites, the second domain added in the admin app, the mailboxes
-# imported from Stalwart's loopback IMAP, the alias and the filters made again, the records published
+# imported from Stalwart's loopback IMAP and ManageSieve, the alias made again, the records published
 # and Stalwart stopped; then the rollback.
 
 OLD=/srv/webmail
@@ -665,11 +665,11 @@ client snapshot 192.0.2.30 1143 none erin@team.example.net "$ERIN_PASSWORD" >"$W
 
 # --- The window ---
 
-log "Window 1: inbound stopped; Stalwart keeps only IMAP and its web interface, on loopback, for the copy"
+log "Window 1: inbound stopped; Stalwart keeps only IMAP, ManageSieve and its web interface, on loopback, for the copy"
 WINDOW_START=$(date +%s)
 moved docker exec stalwart sh /stalwart.sh listeners window
 stalwart_restart
-client closed 192.0.2.30 25 465 993 4190 1143 1587
+client closed 192.0.2.30 25 465 993 4190 1143 1587 14190
 moved docker run --rm --network host -v /src/test/client.py:/client.py:ro -e CA_FILE=/work/ca.pem -v /work:/work \
 	"$SITE_IMAGE" python /client.py find 127.0.0.1 1143 none carol@example.net "$CAROL_PASSWORD" "sim before $MOVE_STAMP"
 pass "Stalwart restarted with its mail ports closed from outside; its IMAP answers on loopback"
@@ -720,21 +720,22 @@ log "Window 5: team.example.net added in the admin app"
 client_at admin.example.net add-domain "$ADMIN_TOKEN" team.example.net
 pass "team.example.net added through the admin API; nothing published yet"
 
-log "Window 6: importing both domains from Stalwart's loopback IMAP, as each mailbox through the mover account"
-SOURCE='"source": {"host": "127.0.0.1", "port": 1143, "tls": "none"}'
+log "Window 6: importing both domains from Stalwart's loopback IMAP and ManageSieve, as each mailbox through the mover account"
+# On the same machine the source's ManageSieve is named: its usual 4190 is now mox's.
+SOURCE='"source": {"host": "127.0.0.1", "port": 1143, "tls": "none", "sieve": {"host": "127.0.0.1", "port": 14190, "tls": "none"}}'
 LOGIN="\"kind\": \"master\", \"user\": \"mover@example.net\", \"password\": \"$MOVER_PASSWORD\", \"form\": \"target%master\""
 CONTACTS='"contacts": "http://127.0.0.1:8080/dav/card"'
 client_at admin.example.net import "$ADMIN_TOKEN" \
 	"{$SOURCE, \"login\": {$LOGIN, \"mailboxes\": [\"carol@example.net\", \"dave@example.net\"]}, \"domain\": \"example.net\", $CONTACTS}" \
-	'{"carol@example.net": {"password": "kept", "contacts": 3}, "dave@example.net": {"password": "reset", "contacts": 0}}'
+	'{"carol@example.net": {"password": "kept", "contacts": 3, "filters": 1}, "dave@example.net": {"password": "reset", "contacts": 0, "filters": 0}}'
 client_at admin.example.net import "$ADMIN_TOKEN" \
 	"{$SOURCE, \"login\": {$LOGIN, \"mailboxes\": [\"erin@team.example.net\"]}, \"domain\": \"team.example.net\", $CONTACTS}" \
-	'{"erin@team.example.net": {"password": "reset", "contacts": 0}}'
+	'{"erin@team.example.net": {"password": "reset", "contacts": 0, "filters": 0}}'
 DAVE_NEW_PASSWORD=sim-$(date +%s)-dave-new
 ERIN_NEW_PASSWORD=sim-$(date +%s)-erin-new
 client_at admin.example.net set-password "$ADMIN_TOKEN" dave@example.net "$DAVE_NEW_PASSWORD"
 client_at admin.example.net set-password "$ADMIN_TOKEN" erin@team.example.net "$ERIN_NEW_PASSWORD"
-pass "both domains imported, every message copied; carol's password carried from the webmail, dave and erin listed for reset and given passwords in the admin app; carol's 3 cards copied"
+pass "both domains imported, every message copied; carol's password carried from the webmail, dave and erin listed for reset and given passwords in the admin app; carol's 3 cards and her filter script copied"
 
 log "team.example.net's carried servers entry still sends its people to Stalwart"
 client_at mail.example.net login-fails erin@team.example.net "$ERIN_NEW_PASSWORD"
@@ -750,13 +751,12 @@ client fetch https://mail.example.net/healthz >/dev/null
 client_at mail.example.net login erin@team.example.net "$ERIN_NEW_PASSWORD" >/dev/null
 pass "erin was refused while the entry pointed at Stalwart; with it taken out of imapio.yaml and the webmail restarted, she signs in through mox"
 
-log "Window 7 and 8: the alias and carol's filters made again"
+log "Window 7 and 8: the alias made again; carol's filters as the import brought them"
 client_at admin.example.net add-address "$ADMIN_TOKEN" carol@example.net info@example.net
 CAROL_TOKEN=$(client_at mail.example.net login carol@example.net "$CAROL_PASSWORD")
 client_at mail.example.net contacts "$CAROL_TOKEN" "Sim Contact 1" "Sim Contact 2" "Sim Contact 3"
-client_at mail.example.net no-filters "$CAROL_TOKEN"
-client_at mail.example.net set-filters "$CAROL_TOKEN" "$(cat "$WORK/carol-filters.json")"
-pass "carol signs in to the webmail with her password unchanged, her 3 cards in her address book; info@example.net is hers again; her filters, which the import does not carry, saved again from the rules the old webmail showed"
+client_at mail.example.net same-filters "$CAROL_TOKEN" "$(cat "$WORK/carol-filters.json")"
+pass "carol signs in to the webmail with her password unchanged, her 3 cards in her address book; info@example.net is hers again; her filters at mox are the rules the old webmail showed, their script active"
 
 log "Window 9 and 10: the records of both domains published, Stalwart stopped"
 records "$WORK/moved-1.log" >"$WORK/zones/example.net.new"
