@@ -8,6 +8,10 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
     client.py login EMAIL PASSWORD                      print an access token
     client.py login-refused EMAIL PASSWORD              require 403 administrator_required
     client.py title URL TITLE                           require the page's <title> to be TITLE
+    client.py site URL TEXT                             require the page to hold TEXT and to have been sent
+                                                        the URL's host and this client's address in
+                                                        X-Forwarded-For
+    client.py redirect URL LOCATION                     require a permanent redirect to LOCATION
     client.py add-mailbox TOKEN ADDRESS PASSWORD        add a mailbox through the admin API
     client.py mailboxes TOKEN DOMAIN                    print the domain's mailboxes
     client.py setup-refused                             require setup to be open and refuse without the code
@@ -38,6 +42,7 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
                                                         FROM_DOMAIN, require DKIM, SPF and DMARC to pass
 """
 
+import http.client
 import imaplib
 import json
 import os
@@ -50,6 +55,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.cookiejar import CookieJar
 from email.message import EmailMessage
@@ -116,6 +122,58 @@ def cmd_fetch(args):
                 fail(f"{url}: {err}")
             time.sleep(2)
     sys.stdout.write(body.decode())
+
+
+def get_once(url):
+    """GETs url over HTTPS without following redirects, waiting for a valid certificate; returns
+    (status, Location, body)."""
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    deadline = time.time() + WAIT_SECONDS
+    while True:
+        conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, context=context(), timeout=10)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response.status, response.getheader("Location"), response.read().decode(errors="replace")
+        except OSError as err:
+            if time.time() > deadline:
+                fail(f"{url}: {err}")
+            time.sleep(3)
+        finally:
+            conn.close()
+
+
+def own_address(host):
+    """The address this client reaches host from, as the server sees it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((host, 443))
+        return s.getsockname()[0]
+
+
+def cmd_site(args):
+    url, text = args
+    host = urllib.parse.urlsplit(url).hostname
+    status, _, body = get_once(url)
+    if status != 200 or text not in body:
+        fail(f"{url}: {status}, not the site: {body[:200]!r}")
+    lines = body.splitlines()
+    if f"Host: {host}" not in lines:
+        fail(f"{url}: the site was not sent its Host: {body!r}")
+    address = own_address(host)
+    if f"X-Forwarded-For: {address}" not in lines:
+        fail(f"{url}: the site was not sent the client's address {address}: {body!r}")
+    print(f"{url}: forwarded, Host {host}, X-Forwarded-For {address}")
+
+
+def cmd_redirect(args):
+    url, location = args
+    status, got, _ = get_once(url)
+    if status != 308 or got != location:
+        fail(f"{url}: {status} to {got}, want 308 to {location}")
+    print(f"{url}: {status} to {got}")
 
 
 def cmd_wait_https(urls):
@@ -501,6 +559,8 @@ COMMANDS = {
     "login": cmd_login,
     "login-refused": cmd_login_refused,
     "title": cmd_title,
+    "site": cmd_site,
+    "redirect": cmd_redirect,
     "add-mailbox": cmd_add_mailbox,
     "mailboxes": cmd_mailboxes,
     "setup-refused": cmd_setup_refused,

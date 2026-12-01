@@ -13,6 +13,11 @@
 # browser setup:
 #   sh install.sh --yes --domain example.com --admin alice@example.com [--admin-host admin.example.com]...
 #
+# Other web sites on this server keep working through mox's web server, which now owns 80 and 443:
+#   --forward webmail.example.net=http://127.0.0.1:8888   forwarded to a service on this machine
+#   --redirect www.example.com=https://example.org/       redirected elsewhere
+# They are kept in sites.conf in the install folder; a re-run keeps them and adds the ones it is given.
+#
 # Running it again upgrades: it pulls the versions this script pins and restarts, and keeps every file it
 # generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a re-run is
 # added to the ones already there.
@@ -45,6 +50,8 @@ DOMAIN=
 MAIL_HOST=
 ADMIN_HOSTS=
 ADMIN=
+# The web sites given as flags, one "kind|host|URL" word each.
+NEW_SITES=
 DIR=/opt/imapio
 IPS=
 PUBLIC_IP=
@@ -64,6 +71,7 @@ usage() {
 Usage: install.sh [--domain example.com] [--mail-host mail.example.com] [--dir /opt/imapio]
                   [--ip ADDRESS[,ADDRESS]] [--public-ip ADDRESS] [--yes]
                   [--admin alice@example.com] [--admin-host admin.example.com]...
+                  [--forward host=http://127.0.0.1:PORT]... [--redirect host=https://other.example/]...
 
   --domain      the first mail domain
   --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
@@ -79,6 +87,19 @@ and the admin app's addresses are set in the browser. For an unattended install:
                 password printed once, and the browser setup is skipped. A new install only
   --admin-host  a host name for the admin app, on any domain (with --admin, default admin.<domain>);
                 repeat for more. On a re-run, each one given is added to those already there
+
+Other web sites on this server, served through mox, which owns ports 80 and 443 (each gets its
+certificate through mox and its DNS record printed at the end):
+
+  --forward     host=URL: forward the host's requests to a web server, usually one on this machine
+                (http://127.0.0.1:8888). It gets the original Host header and the client's address in
+                X-Forwarded-For. Repeat for more
+  --redirect    host=URL: redirect the host's requests. https://other.example/ keeps the path
+                (/a?b goes to https://other.example/a?b); a URL with a path sends every request
+                there. Repeat for more
+
+Sites are kept in sites.conf in the install folder. A re-run keeps them, adds the ones it is given,
+and changes a host given again. The mail host and the admin app's hosts can't be sites.
 EOF
 }
 
@@ -88,6 +109,18 @@ while [ $# -gt 0 ]; do
 	--admin) ADMIN=${2:-}; shift 2 ;;
 	--mail-host) MAIL_HOST=${2:-}; shift 2 ;;
 	--admin-host) ADMIN_HOSTS="$ADMIN_HOSTS ${2:-}"; shift 2 ;;
+	--forward | --redirect)
+		case ${2:-} in
+		*=*) ;;
+		*) die "$1 takes host=URL, as in $1 www.example.com=https://example.org/" ;;
+		esac
+		# The full check comes later; this keeps the list's words whole.
+		case $2 in
+		*[!A-Za-z0-9._~:/%=-]*) die "$1 $2: only letters, digits and . _ ~ : / % - are allowed" ;;
+		esac
+		NEW_SITES="$NEW_SITES ${1#--}|${2%%=*}|${2#*=}"
+		shift 2
+		;;
 	--dir) DIR=${2:-}; shift 2 ;;
 	--ip) IPS=$(printf '%s' "${2:-}" | tr ',' ' '); shift 2 ;;
 	--public-ip) PUBLIC_IP=${2:-}; shift 2 ;;
@@ -198,6 +231,117 @@ if [ -n "$ADMIN" ]; then
 fi
 POSTMASTER=postmaster@$DOMAIN
 
+# --- Other web sites ------------------------------------------------------------------------------
+
+# Web sites that were on this server before mox took ports 80 and 443, served by mox as a forward to
+# their own web server or as a redirect. sites.conf keeps them across runs: one "forward|redirect host
+# URL" per line.
+SITES_FILE=$DIR/sites.conf
+DOMAINS_CONF=$DIR/mox/config/domains.conf
+
+# Sets URL_BASE (scheme://host[:port]), URL_PATH (at least /) and URL_TARGET (the host alone) from
+# the URL in $3, the $1 for host $2; dies when it isn't a plain http or https URL.
+split_url() {
+	case $3 in
+	http://*) URL_BASE=http:// rest=${3#http://} ;;
+	https://*) URL_BASE=https:// rest=${3#https://} ;;
+	*) die "$1 $2: the URL must start with http:// or https://: $3" ;;
+	esac
+	case $rest in
+	*[!A-Za-z0-9._~:/%-]*) die "$1 $2: only letters, digits and . _ ~ : / % - are allowed in the URL: $3" ;;
+	esac
+	authority=${rest%%/*}
+	URL_PATH=${rest#"$authority"}
+	URL_PATH=${URL_PATH:-/}
+	URL_TARGET=$(lower "${authority%:*}")
+	port=
+	case $authority in
+	*:*)
+		port=${authority##*:}
+		case $port in
+		"" | *[!0-9]* | 0*) die "$1 $2: not a port in $3" ;;
+		esac
+		[ "$port" -le 65535 ] || die "$1 $2: not a port in $3"
+		;;
+	esac
+	case $URL_TARGET in
+	localhost) ;;
+	*[!0-9.]*) valid_name "$URL_TARGET" || die "$1 $2: not a host name in $3" ;;
+	*.*.*.*) ;;
+	*) die "$1 $2: not an address in $3" ;;
+	esac
+	URL_BASE=$URL_BASE$URL_TARGET${port:+:$port}
+}
+
+# The mail host and the admin app's hosts are the webmail's, mox answers MTA-STS and autoconfig hosts
+# itself, and the mail server's and the webmail's own ports on loopback stay private.
+check_site() {
+	kind=$1 host=$2 url=$3
+	valid_name "$host" || die "$kind: not a host name: $host"
+	[ "$host" != "$MAIL_HOST" ] || die "$kind: $host is the mail host, the webmail's; a site needs a host of its own"
+	case " $ADMIN_HOSTS $CONF_ADMIN_HOSTS " in
+	*" $host "*) die "$kind: $host is an admin host; a site needs a host of its own" ;;
+	esac
+	case $host in
+	mta-sts.* | autoconfig.*) die "$kind: mox answers $host itself; a site needs another host" ;;
+	esac
+	split_url "$kind" "$host" "$url"
+	case $kind in
+	forward)
+		case $URL_TARGET in
+		127.0.0.1 | localhost)
+			case $port in
+			143 | 587 | 1080 | 4190 | 5432 | 8090) die "forward $host: port $port is the mail server's or the webmail's own" ;;
+			esac
+			;;
+		esac
+		;;
+	redirect)
+		[ "$URL_TARGET" != "$host" ] || die "redirect $host: it would redirect to itself"
+		;;
+	*) die "$SITES_FILE: unknown kind $kind; use forward or redirect" ;;
+	esac
+}
+
+# The admin app's hosts mox serves, those set in the admin app among them.
+CONF_ADMIN_HOSTS=
+if [ -f "$DOMAINS_CONF" ]; then
+	CONF_ADMIN_HOSTS=$(sed -n 's/^[[:space:]]*LogName: imapio-admin-//p' "$DOMAINS_CONF" | tr '\n' ' ')
+fi
+
+# The sites of earlier runs, then the flags': a host given again takes its new URL.
+SITES=
+add_site() {
+	host=$(lower "$2")
+	check_site "$1" "$host" "$3"
+	url=$URL_BASE$URL_PATH
+	kept=
+	for site in $SITES; do
+		rest=${site#*|}
+		[ "${rest%%|*}" = "$host" ] || kept="$kept $site"
+	done
+	SITES="$kept $1|$host|$url"
+}
+if [ -f "$SITES_FILE" ]; then
+	while read -r kind host url extra; do
+		case $kind in "" | "#"*) continue ;; esac
+		if [ -z "$url" ] || [ -n "$extra" ]; then
+			die "$SITES_FILE: each line is: forward|redirect host URL"
+		fi
+		add_site "$kind" "$host" "$url"
+	done <"$SITES_FILE"
+fi
+for site in $NEW_SITES; do
+	kind=${site%%|*}
+	rest=${site#*|}
+	add_site "$kind" "${rest%%|*}" "${rest#*|}"
+done
+SITE_HOSTS=
+for site in $SITES; do
+	rest=${site#*|}
+	SITE_HOSTS="$SITE_HOSTS ${rest%%|*}"
+done
+
 # The addresses mox listens on for the internet: the source address of the default routes. The
 # documentation addresses below are never contacted; they only pick a route.
 detect_ips() {
@@ -221,6 +365,7 @@ say "Domain:         $DOMAIN"
 say "Mail host:      $MAIL_HOST"
 say "Administrator:  ${ADMIN:-set up in the browser}"
 say "Admin app:      ${ADMIN_HOSTS:-set up in the browser}"
+say "Sites:          ${SITE_HOSTS:-none}"
 say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
 say "Folder:         $DIR"
 say "Engine:         $ENGINE"
@@ -229,6 +374,20 @@ say "Engine:         $ENGINE"
 
 umask 077
 mkdir -p "$DIR/config" "$DIR/keys" "$DIR/mox/config/dkim" "$DIR/mox/data" "$DIR/postgres"
+# The sites file is written only when sites are given, so hand edits and comments stay otherwise.
+if [ -n "$NEW_SITES" ]; then
+	{
+		say "# The web sites mox serves beside Imapio's, one \"forward|redirect host URL\" per line. Written by"
+		say "# install.sh, which reads it on every run: edit it, then run install.sh again. Removing a line"
+		say "# doesn't remove the site from mox; delete its site-<host> handler in mox/config/domains.conf too."
+		for site in $SITES; do
+			rest=${site#*|}
+			say "${site%%|*} ${rest%%|*} ${rest#*|}"
+		done
+	} >"$SITES_FILE.tmp"
+	mv "$SITES_FILE.tmp" "$SITES_FILE"
+	say "sites.conf written"
+fi
 # The bundle's own file: replaced on every run, so an upgrade brings its changes.
 cp "$SRC/compose.yaml" "$DIR/compose.yaml"
 chmod 644 "$DIR/compose.yaml"
@@ -529,6 +688,7 @@ else
 		if [ -n "$ADMIN" ] && [ "$ADMIN" != "$POSTMASTER" ]; then account "$ADMIN"; fi
 		say "# The mail host's and the admin hosts' web requests go to the webmail, which tells the apps"
 		say "# apart by host; mox answers ACME, MTA-STS and autoconfig itself, before these handlers."
+		say "# Handlers named site-<host> are the other web sites, from sites.conf."
 		say "WebHandlers:"
 		web_handler "$MAIL_HOST" imapio
 	} >"$MOXCONF/domains.conf"
@@ -543,6 +703,90 @@ for host in $ADMIN_HOSTS; do
 	sed -i "/^WebHandlers:\$/r $MOXCONF/handler.tmp" "$MOXCONF/domains.conf"
 	rm "$MOXCONF/handler.tmp"
 	say "admin host $host added to mox"
+done
+
+# Replaces file $2 with file $1 in one step, keeping $2's owner and mode: mox reads domains.conf as its
+# own user and reloads it when it changes.
+replace_file() {
+	chown "$(stat -c %u:%g "$2")" "$1"
+	chmod "$(stat -c %a "$2")" "$1"
+	mv "$1" "$2"
+}
+
+# The web handler domains.conf should hold for site $1 ("kind|host|URL"), named site-<host>. Redirects
+# are handlers too, not mox's WebDomainRedirects: the webmail saves mox's web server without those when
+# the admin app's hosts change, which would drop them.
+site_entry() {
+	kind=${1%%|*} rest=${1#*|}
+	host=${rest%%|*} url=${rest#*|}
+	split_url "$kind" "$host" "$url"
+	say "${T}-"
+	say "${T}${T}LogName: site-$host"
+	say "${T}${T}Domain: $host"
+	say "${T}${T}PathRegexp: ^/"
+	if [ "$kind" = forward ]; then
+		# mox passes the Host header on as it came and sets X-Forwarded-For, -Host and -Proto.
+		say "${T}${T}WebForward:"
+		say "${T}${T}${T}URL: $url"
+	else
+		# Without a path the request's path and query go along; mox's redirect URL takes no path, so
+		# one given replaces every request's.
+		say "${T}${T}WebRedirect:"
+		say "${T}${T}${T}BaseURL: $URL_BASE"
+		if [ "$URL_PATH" != / ]; then
+			say "${T}${T}${T}OrigPathRegexp: ^/.*\$"
+			say "${T}${T}${T}ReplacePath: $URL_PATH"
+		fi
+	fi
+}
+
+# The handlers named site-$2 in domains.conf on stdin: with $1 show, those handlers; with $1 drop, the
+# file without them.
+site_entries() {
+	awk -v mode="$1" -v host="$2" '
+		function end_item() {
+			if (mine) shown = shown item
+			else if (mode == "drop") printf "%s", item
+			item = ""
+			mine = 0
+		}
+		substr($0, 1, 1) != "\t" {
+			if (handlers) end_item()
+			handlers = ($0 == "WebHandlers:")
+			if (mode == "drop") print
+			next
+		}
+		handlers {
+			if ($0 == "\t-") end_item()
+			item = item $0 "\n"
+			if ($0 == "\t\tLogName: site-" host) mine = 1
+			next
+		}
+		mode == "drop" { print }
+		END {
+			if (handlers) end_item()
+			if (mode == "show") printf "%s", shown
+		}
+	'
+}
+
+# Each site goes into mox's web server unless it is there as it should be; a changed one replaces
+# what was there for its host. New entries go first, like the admin hosts'.
+for site in $SITES; do
+	rest=${site#*|}
+	host=${rest%%|*}
+	what="${site%%|*} to ${rest#*|}"
+	site_entry "$site" >"$MOXCONF/site.tmp"
+	if [ "$(site_entries show "$host" <"$DOMAINS_CONF")" = "$(cat "$MOXCONF/site.tmp")" ]; then
+		rm "$MOXCONF/site.tmp"
+		continue
+	fi
+	site_entries drop "$host" <"$DOMAINS_CONF" >"$MOXCONF/domains.conf.new"
+	grep -q '^WebHandlers:$' "$MOXCONF/domains.conf.new" || say "WebHandlers:" >>"$MOXCONF/domains.conf.new"
+	sed -i "/^WebHandlers:\$/r $MOXCONF/site.tmp" "$MOXCONF/domains.conf.new"
+	rm "$MOXCONF/site.tmp"
+	replace_file "$MOXCONF/domains.conf.new" "$DOMAINS_CONF"
+	say "site $host set in mox: $what"
 done
 
 # One administrator password, two forms: the webmail reads it in plain, mox reads its bcrypt hash.
@@ -690,7 +934,7 @@ say "Set these at your DNS provider. Reverse DNS (PTR) of each address must be $
 say "provider sets that, not your DNS provider."
 say ""
 say "BEGIN DNS RECORDS"
-for host in "$MAIL_HOST" $WEB_ADMIN_HOSTS; do
+for host in "$MAIL_HOST" $WEB_ADMIN_HOSTS $SITE_HOSTS; do
 	for ip in ${PUBLIC_IP:-$IPS}; do
 		case $ip in
 		*:*) say "$host.                    AAAA $ip" ;;
@@ -705,6 +949,10 @@ say "END DNS RECORDS"
 step "Done"
 say "Webmail:        https://$MAIL_HOST (once the records are set)"
 for host in $WEB_ADMIN_HOSTS; do say "Admin app:      https://$host"; done
+for site in $SITES; do
+	rest=${site#*|}
+	say "Site:           https://${rest%%|*} (${site%%|*} to ${rest#*|})"
+done
 if [ -n "$setup_code" ]; then
 	say "Set up:         https://$MAIL_HOST/setup?code=$setup_code"
 	say "Open it once the records are set. The link is for one setup: it stops working when setup is"

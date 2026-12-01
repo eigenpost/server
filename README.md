@@ -30,7 +30,53 @@ For an unattended install, `--admin alice@example.com` names the first administr
 install makes the mailbox, prints its one-time password, gives the admin app `admin.<domain>` (or the
 `--admin-host` names, once per host), and there is no browser setup.
 
-Limits, stated plainly:
+## Other web sites on the server
+
+mox takes ports 80 and 443, so any web site already on the server is served through mox from then on,
+as a forward to its own web server or as a redirect. Name each one at install time:
+
+```sh
+sh install.sh --forward webmail.example.net=http://127.0.0.1:8888 \
+              --redirect www.example.com=https://example.org/ \
+              --redirect old.example.com=https://example.org/moved
+```
+
+- `--forward host=URL` sends the host's requests to that web server, usually one on this machine's
+  loopback. It gets the original `Host` header, the client's address in `X-Forwarded-For`, and
+  `X-Forwarded-Host` and `X-Forwarded-Proto: https`; websockets pass through. Ports the mail server and
+  the webmail use on loopback (143, 587, 1080, 4190, 5432, 8090) are refused.
+- `--redirect host=URL` redirects (308). A bare `https://host/` keeps the path and query
+  (`/a?b` goes to `https://host/a?b`); a URL with a path sends every request to that page.
+
+Each site gets its certificate through mox and its record among the printed ones. The mail host, the
+admin app's hosts and the `mta-sts.` and `autoconfig.` hosts mox answers itself can't be sites; the
+install stops before writing anything when one is named, or when a URL isn't plain `http://` or
+`https://` with a host, an optional port and a path.
+
+The sites are kept in `sites.conf` in the install folder, one `forward|redirect host URL` per line. A
+re-run keeps them and adds the ones it is given; a host given again takes its new URL. To remove a site,
+delete its line there and its handler named `site-<host>` in `mox/config/domains.conf`.
+
+### Moving an existing server
+
+When the server already runs a reverse proxy (Caddy, nginx, Traefik) on 80 and 443, list what it
+serves before installing, then stop it so mox can take the ports:
+
+1. For each site the proxy forwards to a local service (a webmail container published on
+   `127.0.0.1:8888`, say), add `--forward host=http://127.0.0.1:<port>`. A service published on a
+   public address only should be republished on `127.0.0.1`. A service that serves several hosts
+   gets one `--forward` per host, all to the same URL.
+2. For each host that only redirects, add `--redirect host=URL`.
+3. Sites that are plain files need a small web server on loopback first (any static file server on
+   `127.0.0.1:<port>`), then a `--forward` to it.
+4. Stop the old proxy, run the install with the flags, and check each host over HTTPS.
+
+The forward targets keep seeing the client's address in `X-Forwarded-For`, from `127.0.0.1`; a service
+that trusted the old proxy's address for it should trust `127.0.0.1` now.
+
+## Limits
+
+Stated plainly:
 
 - Many hosting providers block outgoing port 25, or have addresses with a poor reputation. The install
   checks port 25 and says what it found; mail to other servers waits until the port is open.
@@ -43,7 +89,7 @@ Limits, stated plainly:
 ## Upgrade
 
 Run `install.sh` again from a newer release. It asks nothing, pulls the versions that release pins and
-restarts; every file it generated before stays as it is, except that a mox that now offers ManageSieve
+restarts; every file it generated before stays as it is (`sites.conf` changes only when sites are given), except that a mox that now offers ManageSieve
 gets it turned on in `mox.conf` and the webmail's `bundled` block. It prints the records again, the admin app's
 addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
 on a re-run adds a host to those already there.
@@ -66,7 +112,15 @@ outside lands in its folder, never in the inbox and with no new-mail event for i
 events, which drive its notifications), that a forward reaches the outside mailbox with its DKIM
 signature valid, and that the auto-reply reaches it once for two messages, re-runs the install and
 checks nothing was lost and no code is printed, re-runs the unattended one to add an admin host and
-move it from upstream mox to Imapio's, which turns ManageSieve on, then tears it all down. It needs the
+move it from upstream mox to Imapio's, which turns ManageSieve on, then tears it all down. Along the
+way it checks the other web sites: the server under test runs a small web server on its loopback (port
+8888) standing in for a webmail that was there before, installed with `--forward
+webmail.example.net=http://127.0.0.1:8888` and `--redirect www.example.com=https://example.org/`; the
+client gets each over HTTPS with a valid certificate, the forwarded site sees the right `Host` and the
+client's address in `X-Forwarded-For`, and the redirect keeps the path. Sites on the mail host, an
+admin host or mox's admin port, and a non-HTTP URL, are refused before anything is written; the
+upgrade keeps `sites.conf`; the unattended server's re-run changes one redirect to a page and adds
+another. It needs the
 webmail image built from the webmail's current branch, `make webmail-image WEBMAIL_SRC=../imapio`, and
 Imapio's mox, `make mox-image MOX_SRC=../imapio-mox` (`imapio-mox:sieve`).
 
@@ -87,6 +141,17 @@ flushes after every write (the webmail's live event stream) and forwards websock
 autoconfig paths are answered by mox before the forward and don't clash with the webmail's. mox's own
 webmail and account pages are kept off the public listener, so the sites are Imapio's alone. That
 drops Caddy from the bundle.
+
+### Other web sites as mox handlers
+
+A server that gets Imapio often already serves web sites on 80 and 443. Rather than a second proxy in
+front of mox, each becomes a handler named `site-<host>` in mox's web server: a `WebForward` or a
+`WebRedirect`. Redirects are handlers rather than mox's `WebDomainRedirects`, because mox hands its web
+server's settings out without those, so the webmail's save of the admin hosts would drop them. mox gets
+each host its certificate like the admin hosts'.
+`sites.conf` is the install's list, so a re-run knows them after mox or the admin app rewrote
+`domains.conf`; the install compares each site's entry with what `domains.conf` holds and rewrites only
+the ones that differ, keeping the file's owner so mox can still read it.
 
 ### Everything on the host's network
 

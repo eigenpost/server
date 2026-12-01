@@ -4,7 +4,9 @@
 # test is set up through its printed setup link as a browser would (the first administrator, who may sign
 # in, the admin app's addresses), the administrator adds a mailbox through the dashboard's API, mail goes
 # out and comes back signed, filters, the auto-reply and forwarding set through the webmail act on mail
-# from outside, and a second run of the install upgrades without losing anything. The other server
+# from outside, web sites that were on the server before keep working through mox (a forward to a
+# service on the server's loopback and redirects), and a second run of the install upgrades without
+# losing anything. The other server
 # installs unattended, with --admin, first with upstream mox and then, on its re-run, with Imapio's mox,
 # which turns ManageSieve on. Everything is torn down at the end; KEEP=1 keeps it.
 #
@@ -23,6 +25,8 @@ MOX_IMAGE=${MOX_IMAGE:-imapio-mox:sieve}
 pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
 UPSTREAM_MOX_IMAGE=$(pin MOX_IMAGE_PIN)
 POSTGRES_IMAGE=$(pin POSTGRES_IMAGE_PIN)
+# The client's image also runs the web site that was on the server before the install.
+SITE_IMAGE=$(sed -n 's/^    image: \(python:.*\)$/\1/p' "$TEST/compose.yaml")
 
 START=$(date +%s)
 SUMMARY=
@@ -108,7 +112,7 @@ docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 ||
 	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../imapio"
 docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
 	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../imapio-mox"
-for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE"; do
+for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
 sim --profile tools down -v --remove-orphans >/dev/null 2>&1 || log "nothing left from an earlier run"
@@ -172,9 +176,21 @@ await_dns mail.example.com 192.0.2.10
 pass "simulated internet up"
 
 log "Loading the images into the servers (they have no internet)"
-docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE"
+docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$SITE_IMAGE"
 for box in server outside; do sim exec -T "$box" docker load -i /work/images.tar; done
 rm -f "$WORK/images.tar"
+
+log "Starting the web site already on the server under test"
+# As an existing webmail is in production: a container listening on the server's loopback only.
+sim exec -T server docker run -d --name existing-site --network host --restart unless-stopped \
+	-v /src/test/site.py:/site.py:ro "$SITE_IMAGE" python /site.py 8888 >/dev/null
+tries=0
+until sim exec -T server wget -q -O /dev/null http://127.0.0.1:8888/; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 30 ] || die "the existing site did not start"
+	sleep 1
+done
+pass "existing site up on the server's loopback, port 8888"
 
 log "Trusting Pebble"
 # Pebble's own certificate, then the root it issues from, which it makes anew at every start.
@@ -203,6 +219,20 @@ install() {
 	cat "$WORK/$box-$run.log"
 	[ "${status:-0}" -eq 0 ] || die "install.sh on $box failed ($status)"
 }
+# Runs install.sh on server $1 with the remaining arguments and requires it to stop, saying $2.
+refused() {
+	box=$1
+	want=$2
+	shift 2
+	if sim exec -T "$box" sh /src/install.sh --yes "$@" >"$WORK/refused.log" 2>&1; then
+		cat "$WORK/refused.log"
+		die "install.sh on $box took: $*"
+	fi
+	grep -qF "$want" "$WORK/refused.log" || {
+		cat "$WORK/refused.log"
+		die "install.sh on $box refused $*, but not saying: $want"
+	}
+}
 records() { sed -n '/^BEGIN DNS RECORDS$/,/^END DNS RECORDS$/p' "$1" | sed '1d;$d'; }
 # The server's printed records split by zone: the admin hosts on example.net go to theirs.
 set_server_records() {
@@ -220,7 +250,8 @@ add_record() {
 }
 
 log "Installing example.org on the outside server, unattended, with upstream mox"
-INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org
+INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org \
+	--redirect www.example.org=https://example.net/
 sim exec -T outside sh -c '! grep -q ManageSieve: /opt/imapio/mox/config/mox.conf && ! grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
 	die "ManageSieve configured for a mox without it"
 grep -q 'Outbound port 25: BLOCKED' "$WORK/outside-1.log" || die "a closed port 25 was not reported"
@@ -229,8 +260,16 @@ BOB_PASSWORD=$(password "$WORK/outside-1.log")
 ! grep -q 'setup?code=' "$WORK/outside-1.log" || die "an unattended install printed a setup link"
 pass "outside installed with --admin and upstream mox: one-time password, no setup link, no ManageSieve; closed port 25 reported and not fatal"
 
-log "Installing example.com on the server under test, with only its domain"
-install server 1 192.0.2.20 --domain example.com
+log "Refusing sites that would take the mail host or are not a plain URL"
+refused server "mail.example.com is the mail host" --domain example.com --forward mail.example.com=http://127.0.0.1:8888
+refused server "must start with http:// or https://" --domain example.com --forward webmail.example.net=ftp://127.0.0.1/
+refused server "port 1080 is the mail server's" --domain example.com --forward webmail.example.net=http://127.0.0.1:1080
+sim exec -T server sh -c '! test -e /opt/imapio' || die "a refused install wrote files"
+pass "sites on the mail host, with a URL other than http or https, or on mox's admin port refused before anything is written"
+
+log "Installing example.com on the server under test, with its domain and the sites already there"
+install server 1 192.0.2.20 --domain example.com \
+	--forward webmail.example.net=http://127.0.0.1:8888 --redirect www.example.com=https://example.org/
 grep -q 'Outbound port 25: open' "$WORK/server-1.log" || die "the open port 25 was not found"
 grep -q 'Reverse DNS of 192.0.2.10: mail.example.com (matches)' "$WORK/server-1.log" || die "reverse DNS not checked"
 SETUP_CODE=$(setup_code "$WORK/server-1.log")
@@ -240,7 +279,11 @@ sim exec -T server sh -c '! grep -q "^IMAPIO_BOOTSTRAP_ADMIN_EMAIL=" /opt/imapio
 	die "the install named an administrator without --admin"
 [ "$(sim exec -T server cat /opt/imapio/keys/setup-code | tr -d '[:space:]')" = "$SETUP_CODE" ] ||
 	die "the printed code is not the webmail's"
-pass "server installed from its domain alone; port 25 and reverse DNS reported; setup link printed"
+grep -q '^Site: *https://webmail.example.net (forward to http://127.0.0.1:8888/)$' "$WORK/server-1.log" ||
+	die "the forwarded site is not listed"
+sim exec -T server grep -qx 'redirect www.example.com https://example.org/' /opt/imapio/sites.conf ||
+	die "the redirect is not in sites.conf"
+pass "server installed from its domain and two sites; port 25 and reverse DNS reported; setup link printed"
 
 # --- 2. The printed records, and certificates -----------------------------------------------------
 
@@ -267,6 +310,11 @@ client title https://admin.example.org/ "Imapio administration"
 # Until setup finishes, every host opens the admin app's setup.
 client title "https://mail.example.com/setup?code=$SETUP_CODE" "Imapio administration"
 pass "the setup link opens the admin app; the unattended install serves the webmail and the admin app"
+
+log "Checking the sites that were on the server before"
+client site https://webmail.example.net/inbox "existing site"
+client redirect "https://www.example.com/some/page?x=1" "https://example.org/some/page?x=1"
+pass "webmail.example.net: valid certificate, forwarded to the site on the server's loopback with its Host and the client's address in X-Forwarded-For; www.example.com redirects to example.org keeping the path"
 
 log "Checking that only mox faces the network"
 # The admin and account interfaces, plain IMAP and submission, the webmail and the database.
@@ -374,7 +422,7 @@ pass "the auto-reply reached the outside mailbox once for two messages, signed f
 
 # Every file the install generated, the database excepted: mox's domains.conf changed when alice and
 # the admin hosts were added, and must not change again now.
-GENERATED='.env config/imapio.yaml config/mox-admin-password keys/keyset.json mox/config/mox.conf mox/config/domains.conf mox/config/adminpasswd mox/config/dkim/*'
+GENERATED='.env sites.conf config/imapio.yaml config/mox-admin-password keys/keyset.json mox/config/mox.conf mox/config/domains.conf mox/config/adminpasswd mox/config/dkim/*'
 fingerprint() { sim exec -T server sh -c "cd /opt/imapio && sha256sum $GENERATED"; }
 
 log "Running the install again (the upgrade)"
@@ -385,7 +433,9 @@ diff "$WORK/before.sum" "$WORK/after.sum" || die "the upgrade rewrote generated 
 ! grep -q 'setup?code=' "$WORK/server-2.log" || die "the upgrade printed a setup code after setup"
 grep -q '^Setup is finished' "$WORK/server-2.log" || die "the upgrade did not say how to sign in"
 grep -q '^Admin app: *https://manage.example.net$' "$WORK/server-2.log" || die "the upgrade lost the admin hosts"
-pass "upgrade kept every generated file; no setup code printed; sign-in and the admin hosts shown"
+grep -q '^Site: *https://www.example.com (redirect to https://example.org/)$' "$WORK/server-2.log" ||
+	die "the upgrade lost the sites"
+pass "upgrade kept every generated file, sites.conf among them; no setup code printed; sign-in, the admin hosts and the sites shown"
 
 # The upgrade's records include the admin hosts set in the admin app, so setting them keeps them.
 set_server_records "$WORK/server-2.log"
@@ -395,10 +445,16 @@ client_at manage.example.net mailboxes "$TOKEN" example.com | grep -qx alice@exa
 	die "alice is gone after the upgrade"
 client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "$IN_SUBJECT"
 client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
-pass "after the upgrade: administrator still administrator, alice and her mail still there"
+client site https://webmail.example.net/ "existing site"
+pass "after the upgrade: administrator still administrator, alice and her mail still there, the site still forwarded"
 
-log "Running the unattended install again with one more admin host, now with Imapio's mox"
-install outside 2 192.0.2.10 --admin-host console.example.org
+refused outside "admin.example.org is an admin host" --forward admin.example.org=http://127.0.0.1:8888
+refused outside "console.example.org is an admin host" --admin-host console.example.org --redirect console.example.org=https://example.net/
+pass "a site on an admin host refused, given before or with the host"
+
+log "Running the unattended install again with one more admin host and sites, now with Imapio's mox"
+install outside 2 192.0.2.10 --admin-host console.example.org \
+	--redirect www.example.org=https://example.net/welcome --redirect old.example.org=https://example.org/
 sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
 	die "the upgrade to a mox with ManageSieve did not turn it on"
 sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/imapio.yaml ||
@@ -414,6 +470,11 @@ client_at console.example.org login bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "an admin host added on a re-run gets its record, certificate and the admin app; the others stay"
 client_at mail.example.org filters-available "$(client_at mail.example.org login bob@example.org "$BOB_PASSWORD")"
 pass "the re-run with Imapio's mox turned ManageSieve on, and the webmail offers filters and auto-reply"
+await_dns old.example.org 192.0.2.20
+client redirect https://www.example.org/anything https://example.net/welcome
+client redirect "https://old.example.org/a/b?c=1" "https://example.org/a/b?c=1"
+[ "$(sim exec -T outside grep -c '^redirect ' /opt/imapio/sites.conf)" = 2 ] || die "sites.conf does not hold both redirects"
+pass "the re-run changed www.example.org's redirect to a page and added old.example.org's; both have certificates"
 
 # --- The admin secret never shows -----------------------------------------------------------------
 
