@@ -1,0 +1,11 @@
+# The proxy in front of the old server's web sites before the install, as Caddy runs on a production
+# server: it holds ports 80 and 443 and hands requests to a webmail on loopback. Plain HTTP on both
+# ports; the simulation checks that the install can take them over once it is stopped.
+{
+	auto_https off
+	admin off
+}
+
+:80, :443 {
+	reverse_proxy 127.0.0.1:8888
+}

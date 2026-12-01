@@ -48,8 +48,33 @@ has no HTTPS of its own.
     client.py expect HOST USER PASSWORD SUBJECT [FROM_DOMAIN]
                                                         wait for the message over IMAP (993); with
                                                         FROM_DOMAIN, require DKIM, SPF and DMARC to pass
+
+The move from another mail server (IMAP on PORT, with TLS "tls" or "none" for the old server's plain
+port):
+
+    client.py seed HOST PORT TLS USER PASSWORD          append known mail to several folders, Sent and Junk
+                                                        among them, with flags, keywords and dates
+    client.py snapshot HOST PORT TLS USER PASSWORD      print every non-empty folder (by special use, else
+                                                        by name) with each message's Message-ID, flags (but
+                                                        those MOX_FLAGS names) and internal date, as JSON
+    client.py find HOST PORT TLS USER PASSWORD SUBJECT  wait for the message in any folder
+    client.py smtp-deliver HOST FROM TO SUBJECT         deliver on port 25 as another mail server does
+    client.py add-cards URL USER PASSWORD N             put N cards in USER's address book over CardDAV at
+                                                        URL (the server's base, as http://127.0.0.1:8080)
+    client.py contacts TOKEN NAME...                    require each name in the person's contacts
+    client.py get-filters TOKEN                         print the filter rules as set-filters takes them
+    client.py no-filters TOKEN                          require no filter rules
+    client.py add-domain TOKEN DOMAIN                   add a domain through the admin API
+    client.py records TOKEN DOMAIN                      print the domain's DNS records from the admin API
+    client.py set-password TOKEN ADDRESS PASSWORD       set a mailbox's password through the admin API
+    client.py add-address TOKEN MAILBOX ADDRESS         give a mailbox another address through the admin API
+    client.py login-fails EMAIL PASSWORD                require the sign-in to fail
+    client.py import TOKEN REQUEST EXPECT               start an import through the admin API and wait for
+                                                        it; EXPECT maps each address to its password
+                                                        (kept or reset) and its cards copied
 """
 
+import base64
 import http.client
 import imaplib
 import json
@@ -617,6 +642,274 @@ def cmd_closed(args):
             print(f"{host}:{port} closed from outside")
 
 
+# --- Moving in from another mail server ----------------------------------------------------------
+
+
+def imap_open(host, port, tls, user, password):
+    if tls == "tls":
+        imap = imaplib.IMAP4_SSL(host, int(port), ssl_context=context(), timeout=30)
+    else:
+        imap = imaplib.IMAP4(host, int(port), timeout=30)
+    imap.login(user, password)
+    return imap
+
+
+LIST_LINE = re.compile(rb'^\((?P<attrs>[^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (?P<name>.+)$')
+SPECIAL_USES = {"\\sent", "\\junk", "\\drafts", "\\trash", "\\archive", "\\all", "\\flagged"}
+
+
+def folders(imap):
+    """(name, special use or None) of every folder that can be opened."""
+    status, lines = imap.list('""', "* RETURN (SPECIAL-USE)")
+    if status != "OK":
+        fail(f"LIST: {status} {lines}")
+    out = []
+    for line in lines:
+        if isinstance(line, tuple):
+            # A name sent as a literal.
+            attrs, name = re.match(rb"^\(([^)]*)\)", line[0]).group(1), line[1]
+        else:
+            m = LIST_LINE.match(line)
+            if not m:
+                fail(f"LIST line: {line!r}")
+            attrs, name = m.group("attrs"), m.group("name")
+            if name.startswith(b'"'):
+                name = name[1:-1].replace(b'\\"', b'"').replace(b"\\\\", b"\\")
+        attrs = attrs.decode().lower().split()
+        if "\\noselect" in attrs or "\\nonexistent" in attrs:
+            continue
+        use = next((a for a in attrs if a in SPECIAL_USES), None)
+        out.append((name.decode(), use))
+    return out
+
+
+def quoted(name):
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+SEED = [
+    # folder (a special use, or a name), flags, internal date
+    ("INBOX", "\\Seen", "05-Jan-2026 09:15:00 +0000"),
+    ("INBOX", "\\Seen \\Flagged", "12-Feb-2026 14:30:00 +0000"),
+    ("INBOX", "\\Seen \\Answered $label1", "03-Mar-2026 08:00:00 +0000"),
+    ("INBOX", "", "20-Apr-2026 17:45:00 +0000"),
+    ("\\sent", "\\Seen", "06-Jan-2026 10:00:00 +0000"),
+    ("\\sent", "\\Seen", "21-Apr-2026 07:30:00 +0000"),
+    ("\\junk", "", "15-Mar-2026 23:59:00 +0000"),
+    ("\\drafts", "\\Draft \\Seen", "01-May-2026 12:00:00 +0000"),
+    ("Projects", "\\Seen", "10-Feb-2025 11:11:00 +0000"),
+    ("Projects", "\\Seen $label2", "11-Feb-2025 11:12:00 +0000"),
+    ("Projects/2026", "\\Flagged", "02-Jan-2026 06:00:00 +0000"),
+]
+
+
+def cmd_seed(args):
+    host, port, tls, user, password = args
+    with imap_open(host, port, tls, user, password) as imap:
+        for name in ("Projects", "Projects/2026"):
+            status, answer = imap.create(quoted(name))
+            if status != "OK":
+                fail(f"CREATE {name}: {answer}")
+        by_use = {use: name for name, use in folders(imap) if use}
+        for n, (folder, flags, date) in enumerate(SEED):
+            name = by_use.get(folder, folder)
+            message = EmailMessage()
+            message["From"] = user
+            message["To"] = "bob@example.org"
+            message["Subject"] = f"seed {n} in {name}"
+            message["Date"] = date
+            message["Message-ID"] = f"<seed-{n}.{user.replace('@', '.')}@example.net>"
+            message.set_content(f"Seed message {n} for {user}.\n")
+            status, answer = imap.append(quoted(name), f"({flags})", f'"{date}"', message.as_bytes())
+            if status != "OK":
+                fail(f"APPEND to {name}: {answer}")
+    print(f"{user}: {len(SEED)} messages in INBOX, Sent, Junk, Drafts, Projects and Projects/2026")
+
+
+# Flags a snapshot leaves out: \Recent, which belongs to a session, and the junk filter's training flags,
+# which the install's mox sets itself on every message by the folder it is in (AutomaticJunkFlags).
+MOX_FLAGS = {"\\recent", "$junk", "$notjunk"}
+
+
+def cmd_snapshot(args):
+    host, port, tls, user, password = args
+    out = {}
+    with imap_open(host, port, tls, user, password) as imap:
+        for name, use in folders(imap):
+            status, data = imap.select(quoted(name), readonly=True)
+            if status != "OK":
+                fail(f"SELECT {name}: {data}")
+            if int(data[0]) == 0:
+                continue
+            _, lines = imap.fetch("1:*", "(FLAGS INTERNALDATE)")
+            seen = {}
+            for line in lines:
+                flags = re.search(rb"FLAGS \(([^)]*)\)", line)
+                date = re.search(rb'INTERNALDATE "([^"]+)"', line)
+                if not flags or not date:
+                    fail(f"FETCH line: {line!r}")
+                when = time.mktime(imaplib.Internaldate2tuple(b'INTERNALDATE "' + date.group(1) + b'"'))
+                kept = sorted(f for f in flags.group(1).decode().split() if f.lower() not in MOX_FLAGS)
+                seen[int(line.split()[0])] = [kept, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))]
+            _, parts = imap.fetch("1:*", "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            messages = []
+            for part in parts:
+                if not isinstance(part, tuple):
+                    continue
+                num = int(part[0].split()[0])
+                header = BytesHeaderParser().parsebytes(part[1])
+                messages.append([str(header.get("Message-ID", "")).strip()] + seen[num])
+            out[use or ("INBOX" if name.upper() == "INBOX" else name)] = sorted(messages)
+    print(json.dumps(out, indent=1, sort_keys=True))
+
+
+def cmd_find(args):
+    host, port, tls, user, password, subject = args
+    deadline = time.time() + WAIT_SECONDS
+    while True:
+        try:
+            with imap_open(host, port, tls, user, password) as imap:
+                for name, _ in folders(imap):
+                    imap.select(quoted(name), readonly=True)
+                    _, found = imap.search(None, "SUBJECT", f'"{subject}"')
+                    if found[0].split():
+                        print(f"{user} has {subject!r} in {name}")
+                        return
+        except (imaplib.IMAP4.error, OSError) as err:
+            if time.time() > deadline:
+                fail(f"IMAP {user}@{host}:{port}: {err}")
+        if time.time() > deadline:
+            fail(f"{subject!r} did not reach {user} within {WAIT_SECONDS}s")
+        time.sleep(3)
+
+
+def cmd_smtp_deliver(args):
+    host, sender, to, subject = args
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = to
+    message["Subject"] = subject
+    message.set_content(f"{subject}\n")
+    deadline = time.time() + WAIT_SECONDS
+    while True:
+        try:
+            with smtplib.SMTP(host, 25, local_hostname="mail.example.org", timeout=30) as smtp:
+                smtp.send_message(message)
+            break
+        except (smtplib.SMTPException, OSError) as err:
+            if time.time() > deadline:
+                fail(f"deliver to {to} at {host}:25: {err}")
+            time.sleep(3)
+    print(f"delivered {subject!r} to {to} at {host}:25")
+
+
+def cmd_add_cards(args):
+    base, user, password, count = args
+    auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    book = f"{base}/dav/card/{urllib.parse.quote(user)}/default"
+    for n in range(1, int(count) + 1):
+        card = (f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:sim-card-{n}\r\nFN:Sim Contact {n}\r\n"
+                f"EMAIL:contact{n}@example.org\r\nEND:VCARD\r\n").encode()
+        request = urllib.request.Request(f"{book}/sim-card-{n}.vcf", data=card, method="PUT")
+        request.add_header("Content-Type", "text/vcard")
+        request.add_header("Authorization", auth)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status not in (201, 204):
+                fail(f"PUT card {n}: {response.status}")
+    print(f"{user}: {count} cards in the address book at {book}/")
+
+
+def cmd_contacts(args):
+    token, names = args[0], args[1:]
+    body = require("GET contacts", api("GET", "/api/v1/contacts", token), 200)
+    have = sorted(c["name"] for c in body["contacts"])
+    missing = [n for n in names if n not in have]
+    if missing:
+        fail(f"contacts {missing} missing from {have}")
+    print(f"contacts: {have}")
+
+
+def filters_of(token):
+    return require("GET filters", api("GET", f"/api/v1/accounts/{account_id(token)}/filters", token), 200)
+
+
+def cmd_get_filters(args):
+    (token,) = args
+    print(json.dumps({"rules": filters_of(token)["rules"]}))
+
+
+def cmd_no_filters(args):
+    (token,) = args
+    rules = filters_of(token)["rules"]
+    if rules:
+        fail(f"filters already there: {rules}")
+    print("no filter rules")
+
+
+def cmd_add_domain(args):
+    token, domain = args
+    body = require(f"add domain {domain}", api("POST", "/api/v1/admin/domains", token, {"domain": domain}), 201)
+    print(f"domain added: {body['domain']}")
+
+
+def cmd_records(args):
+    token, domain = args
+    body = require(f"records of {domain}", api("GET", f"/api/v1/admin/domains/{domain}/records", token), 200)
+    for record in body["records"]:
+        print(record)
+
+
+def cmd_set_password(args):
+    token, address, password = args
+    require(f"set {address}'s password",
+            api("POST", f"/api/v1/admin/mailboxes/{address}/password", token, {"password": password}), 204)
+    print(f"{address}: password set")
+
+
+def cmd_add_address(args):
+    token, mailbox, address = args
+    require(f"add {address} to {mailbox}",
+            api("POST", f"/api/v1/admin/mailboxes/{mailbox}/addresses", token, {"address": address}), 201)
+    print(f"{mailbox}: also {address}")
+
+
+def cmd_login_fails(args):
+    email, password = args
+    status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
+    if status == 200:
+        fail(f"login {email} at {os.environ['WEBMAIL_HOST']} succeeded")
+    print(f"{email} refused at {os.environ['WEBMAIL_HOST']}: {status} {body}")
+
+
+def cmd_import(args):
+    token, request, expect = args
+    expect = json.loads(expect)
+    job = require("POST import", api("POST", "/api/v1/admin/import", token, json.loads(request)), 202)
+    deadline = time.time() + 2 * WAIT_SECONDS
+    while job["state"] == "running":
+        if time.time() > deadline:
+            fail(f"the import did not finish within {2 * WAIT_SECONDS}s: {job}")
+        time.sleep(2)
+        job = require("GET import", api("GET", f"/api/v1/admin/import/{job['id']}", token), 200)
+    if job["state"] != "finished":
+        fail(f"import {job['state']}: {job}")
+    for mailbox in job["mailboxes"]:
+        address = mailbox["address"]
+        want = expect[address]
+        if mailbox["state"] != "done" or mailbox["error"] is not None:
+            fail(f"{address}: {mailbox}")
+        if mailbox["messages"] == 0 or mailbox["copied"] + mailbox["skipped"] != mailbox["messages"]:
+            fail(f"{address}: not every message copied: {mailbox}")
+        if mailbox["password"] != want["password"] or mailbox["contacts"] != want["contacts"]:
+            fail(f"{address}: want {want}, got {mailbox}")
+        print(f"{address}: {mailbox['copied']} of {mailbox['messages']} messages copied from "
+              f"{mailbox['folders']} folders, {mailbox['contacts']} cards, password {mailbox['password']}")
+    reset = sorted(a for a, w in expect.items() if w["password"] == "reset")
+    if sorted(job["resetPasswords"]) != reset:
+        fail(f"listed for reset: {job['resetPasswords']}, want {reset}")
+    print(f"listed for reset: {job['resetPasswords']}")
+
+
 COMMANDS = {
     "fetch": cmd_fetch,
     "wait-https": cmd_wait_https,
@@ -646,6 +939,20 @@ COMMANDS = {
     "filters-available": cmd_filters_available,
     "filter-delivery": cmd_filter_delivery,
     "count": cmd_count,
+    "seed": cmd_seed,
+    "snapshot": cmd_snapshot,
+    "find": cmd_find,
+    "smtp-deliver": cmd_smtp_deliver,
+    "add-cards": cmd_add_cards,
+    "contacts": cmd_contacts,
+    "get-filters": cmd_get_filters,
+    "no-filters": cmd_no_filters,
+    "add-domain": cmd_add_domain,
+    "records": cmd_records,
+    "set-password": cmd_set_password,
+    "add-address": cmd_add_address,
+    "login-fails": cmd_login_fails,
+    "import": cmd_import,
 }
 
 if __name__ == "__main__":

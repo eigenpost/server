@@ -13,7 +13,7 @@ test:
 	WEBMAIL_IMAGE=$(WEBMAIL_IMAGE) MOX_IMAGE=$(MOX_IMAGE) test/run.sh
 
 lint:
-	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) -s sh install.sh test/run.sh
+	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) -s sh install.sh test/run.sh test/stalwart.sh
 
 webmail-image:
 	docker build -f $(WEBMAIL_SRC)/docker/backend.Dockerfile -t $(WEBMAIL_IMAGE) $(WEBMAIL_SRC)

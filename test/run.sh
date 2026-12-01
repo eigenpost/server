@@ -8,10 +8,15 @@
 # service on the server's loopback and redirects), and a second run of the install upgrades without
 # losing anything. The other server
 # installs unattended, with --admin, first with upstream mox and then, on its re-run, with Imapio's mox,
-# which turns ManageSieve on. A third server runs Imapio's webmail on its own (the previous release, with
-# its Postgres, keys and an operator file with a brand), signed in to the other two's mailboxes, and moves
-# into a new install with --webmail-from: its person signs in with the same password, a mailbox's stored
-# password still opens, the brand shows, setup is not offered, and the old webmail's data is untouched.
+# which turns ManageSieve on. A third server is a production server before its move: Imapio's webmail on
+# its own (the previous release, with its Postgres, keys and an operator file with a brand), signed in to
+# the other two's mailboxes and to its own Stalwart's, which serves two domains, and a proxy holding 80
+# and 443 in front of another webmail on loopback. It moves as the production runbook says: inbound
+# stopped at Stalwart, the proxy stopped, the install with --webmail-from and the proxy's sites, the
+# second domain added and both domains' mailboxes imported from Stalwart through the admin API, the alias
+# and filters made again and the records published. Then its people sign in with the same passwords, the
+# mailboxes hold what Stalwart held, mail flows for both domains, the sites work, the old webmail's data is
+# untouched; and the rollback brings mail back to Stalwart, timed.
 # Everything is torn down at the end; KEEP=1 keeps it.
 #
 # Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default imapio-webmail:dev;
@@ -34,6 +39,9 @@ UPSTREAM_MOX_IMAGE=$(pin MOX_IMAGE_PIN)
 POSTGRES_IMAGE=$(pin POSTGRES_IMAGE_PIN)
 # The client's image also runs the web site that was on the server before the install.
 SITE_IMAGE=$(sed -n 's/^    image: \(python:.*\)$/\1/p' "$TEST/compose.yaml")
+# The moved server's old mail server, and the proxy in front of its web sites, as in production.
+STALWART_IMAGE=stalwartlabs/stalwart:v0.16.14
+PROXY_IMAGE=caddy:2.10.2-alpine
 
 START=$(date +%s)
 SUMMARY=
@@ -119,7 +127,7 @@ docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 ||
 	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../imapio"
 docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
 	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../imapio-mox"
-for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE"; do
+for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE" "$STALWART_IMAGE" "$PROXY_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
 if ! docker image inspect "$OLD_WEBMAIL_IMAGE" >/dev/null 2>&1 && ! docker pull "$OLD_WEBMAIL_IMAGE"; then
@@ -168,7 +176,7 @@ printf 'mail IN A 192.0.2.10\n' >"$WORK/zones/example.com.records"
 printf 'mail IN A 192.0.2.20\n' >"$WORK/zones/example.org.records"
 # Another domain, a client's own, holding an admin host and nothing else until the install's records.
 : >"$WORK/zones/example.net.records"
-printf '10 IN PTR mail.example.com.\n20 IN PTR mail.example.org.\n' >"$WORK/zones/2.0.192.in-addr.arpa.records"
+printf '10 IN PTR mail.example.com.\n20 IN PTR mail.example.org.\n30 IN PTR mail.example.net.\n' >"$WORK/zones/2.0.192.in-addr.arpa.records"
 for zone in example.com example.org example.net 2.0.192.in-addr.arpa; do write_zone "$zone"; done
 
 # --- The simulated internet -----------------------------------------------------------------------
@@ -190,11 +198,14 @@ log "Loading the images into the servers (they have no internet)"
 docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$SITE_IMAGE"
 for box in server outside moved; do sim exec -T "$box" docker load -i /work/images.tar; done
 rm -f "$WORK/images.tar"
+# The moved server's old software: its mail server, its proxy and, when it differs, its webmail.
 if [ "$OLD_WEBMAIL_IMAGE" != "$WEBMAIL_IMAGE" ]; then
-	docker save -o "$WORK/old-webmail.tar" "$OLD_WEBMAIL_IMAGE"
-	sim exec -T moved docker load -i /work/old-webmail.tar
-	rm -f "$WORK/old-webmail.tar"
+	docker save -o "$WORK/old-server.tar" "$STALWART_IMAGE" "$PROXY_IMAGE" "$OLD_WEBMAIL_IMAGE"
+else
+	docker save -o "$WORK/old-server.tar" "$STALWART_IMAGE" "$PROXY_IMAGE"
 fi
+sim exec -T moved docker load -i /work/old-server.tar
+rm -f "$WORK/old-server.tar"
 
 log "Starting the web site already on the server under test"
 # As an existing webmail is in production: a container listening on the server's loopback only.
@@ -492,7 +503,14 @@ client redirect "https://old.example.org/a/b?c=1" "https://example.org/a/b?c=1"
 [ "$(sim exec -T outside grep -c '^redirect ' /opt/imapio/sites.conf)" = 2 ] || die "sites.conf does not hold both redirects"
 pass "the re-run changed www.example.org's redirect to a page and added old.example.org's; both have certificates"
 
-# --- A webmail moved in --------------------------------------------------------------------------
+# --- A server moved in: its webmail and its mail server ----------------------------------------
+
+# The moved server as a production server is before the move: Imapio's webmail on its own, Stalwart
+# with two domains, and a proxy holding 80 and 443 in front of another webmail on loopback. The window
+# then follows the production runbook in order: inbound stopped at Stalwart, the proxy stopped, the
+# install with --webmail-from and the sites, the second domain added in the admin app, the mailboxes
+# imported from Stalwart's loopback IMAP, the alias and the filters made again, the records published
+# and Stalwart stopped; then the rollback.
 
 OLD=/srv/webmail
 moved() { sim exec -T moved "$@"; }
@@ -509,9 +527,99 @@ old_fingerprint() {
 	moved sh -c "cd $OLD && sha256sum .env.prod keys/keyset.json config/imapio.yaml config/brands/example-org.svg &&
 		docker compose -f compose.prod.yaml --env-file .env.prod exec -T postgres pg_dump -U webmail -d webmail --data-only | sha256sum"
 }
+old_webmail_up() {
+	tries=0
+	until moved wget -q -O /dev/null http://127.0.0.1:8090/healthz; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || die "the old webmail did not start"
+		sleep 2
+	done
+}
+# Waits for Stalwart's web interface, which answers once Stalwart has started.
+stalwart_up() {
+	tries=0
+	until moved docker exec stalwart curl -sf -o /dev/null http://127.0.0.1:8080/healthz/live; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || die "Stalwart did not start"
+		sleep 1
+	done
+}
+# Stalwart applies listener changes when it starts.
+stalwart_restart() {
+	moved docker restart stalwart >/dev/null
+	stalwart_up
+}
+# The example.net zone from the server under test's records and $1, the moved server's records file.
+# The admin app gives a DKIM key as one string; a zone file takes at most 255 characters a string, so a
+# longer one is split, as DNS providers do.
+moved_zone() {
+	cat "$WORK/zones/example.net.base" "$1" | awk '
+		match($0, /"[^"]*"/) && RLENGTH > 257 {
+			s = substr($0, RSTART + 1, RLENGTH - 2)
+			out = ""
+			while (length(s) > 255) {
+				out = out "\"" substr(s, 1, 255) "\" "
+				s = substr(s, 256)
+			}
+			$0 = substr($0, 1, RSTART - 1) out "\"" s "\"" substr($0, RSTART + RLENGTH)
+		}
+		{ print }
+	' >"$WORK/zones/example.net.records"
+	write_zone example.net
+}
 
-log "Starting the webmail on its own on the moved server ($OLD_WEBMAIL_IMAGE), with the other two's mailboxes"
-# Its mailboxes' TLS ports, in plain on this server: the install's webmail trusts no test CA.
+MOVE_STAMP=$(date +%s)
+CAROL_PASSWORD=sim-$MOVE_STAMP-carol
+DAVE_PASSWORD=sim-$MOVE_STAMP-dave
+ERIN_PASSWORD=sim-$MOVE_STAMP-erin
+MOVER_PASSWORD=sim-$MOVE_STAMP-mover
+
+log "Starting the old mail server on the moved server: Stalwart, a proxy on 80 and 443 and a webmail behind it"
+moved docker run -d --name stalwart --network host --user 0 --restart unless-stopped \
+	-v stalwart-data:/var/lib/stalwart -v stalwart-config:/etc/stalwart -v /src/test/stalwart.sh:/stalwart.sh:ro \
+	-e STALWART_DOMAINS="example.net team.example.net" \
+	-e STALWART_USERS="carol@example.net:$CAROL_PASSWORD dave@example.net:$DAVE_PASSWORD erin@team.example.net:$ERIN_PASSWORD" \
+	-e STALWART_ALIASES="info@example.net=carol@example.net" -e STALWART_MOVER="mover@example.net:$MOVER_PASSWORD" \
+	--entrypoint sh "$STALWART_IMAGE" /stalwart.sh serve >/dev/null
+tries=0
+until moved docker exec stalwart test -s /etc/stalwart/sim-admin 2>/dev/null; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 90 ] || die "Stalwart's setup did not finish"
+	sleep 1
+done
+stalwart_up
+moved docker run -d --name snappymail --network host --restart unless-stopped \
+	-v /src/test/site.py:/site.py:ro "$SITE_IMAGE" python /site.py 8888 >/dev/null
+moved docker run -d --name proxy --network host --restart unless-stopped \
+	-v /src/test/Caddyfile:/etc/caddy/Caddyfile:ro "$PROXY_IMAGE" >/dev/null
+# Its records before the move. The rollback puts them back.
+cp "$WORK/zones/example.net.records" "$WORK/zones/example.net.base"
+cat >"$WORK/zones/example.net.old" <<'EOF'
+example.net. IN MX 10 mail.example.net.
+team.example.net. IN MX 10 mail.example.net.
+example.net. IN TXT "v=spf1 mx -all"
+team.example.net. IN TXT "v=spf1 mx -all"
+mail.example.net. IN A 192.0.2.30
+admin.example.net. IN A 192.0.2.30
+snappy.example.net. IN A 192.0.2.30
+oldmail.example.net. IN A 192.0.2.30
+EOF
+moved_zone "$WORK/zones/example.net.old"
+await_dns snappy.example.net 192.0.2.30
+client fetch http://snappy.example.net/ | grep -qx 'existing site' || die "the proxy does not serve the site"
+pass "old server up: Stalwart with example.net and team.example.net, three mailboxes, an alias and a mover account; the proxy on 80 and 443 serves a webmail on loopback"
+
+log "Mail and contacts on Stalwart"
+client seed 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD"
+client seed 192.0.2.30 1143 none dave@example.net "$DAVE_PASSWORD"
+client seed 192.0.2.30 1143 none erin@team.example.net "$ERIN_PASSWORD"
+old_client add-cards http://127.0.0.1:8080 carol@example.net "$CAROL_PASSWORD" 3
+client send mail.example.org bob@example.org "$BOB_PASSWORD" info@example.net "sim before $MOVE_STAMP"
+client find 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD" "sim before $MOVE_STAMP"
+pass "each mailbox seeded with 11 messages in INBOX, Sent, Junk, Drafts and two folders of its own, with flags, keywords and dates; 3 cards in carol's address book; mail from outside to the alias info@example.net reached carol at Stalwart"
+
+log "Starting the webmail on its own on the moved server ($OLD_WEBMAIL_IMAGE), with the other two's mailboxes and Stalwart's"
+# The other two's TLS ports, in plain on this server: the install's webmail trusts no test CA.
 moved docker run -d --name relay --network host --restart unless-stopped \
 	-v /src/test/relay.py:/relay.py:ro -v /work/ca.pem:/ca.pem:ro "$SITE_IMAGE" python /relay.py /ca.pem \
 	10143=mail.example.org:993 10465=mail.example.org:465 10144=mail.example.com:993 10466=mail.example.com:465 >/dev/null
@@ -537,54 +645,178 @@ moved cp /work/old.env "$OLD/.env.prod"
 rm "$WORK/old.env"
 old_stack run --rm keys init --out /etc/imapio-keys/keyset.json
 old_stack up -d
-tries=0
-until moved wget -q -O /dev/null http://127.0.0.1:8090/healthz; do
-	tries=$((tries + 1))
-	[ "$tries" -lt 60 ] || die "the old webmail did not start"
-	sleep 2
-done
+old_webmail_up
 OLD_TOKEN=$(old_client login bob@example.org "$BOB_PASSWORD")
 old_client add-account "$OLD_TOKEN" alice@example.com "$ALICE_PASSWORD"
 old_client account-opens "$OLD_TOKEN" alice@example.com
-pass "old webmail up on its own: bob@example.org signed in, alice@example.com added with her stored password"
+CAROL_OLD_TOKEN=$(old_client login carol@example.net "$CAROL_PASSWORD")
+old_client account-opens "$CAROL_OLD_TOKEN" carol@example.net
+old_client set-filters "$CAROL_OLD_TOKEN" '{"rules": [
+	{"id": "r1", "name": "Receipts", "on": true, "match": "all",
+	 "conditions": [{"field": "subject", "op": "contains", "value": "sim receipt"}],
+	 "actions": [{"type": "move", "folder": "Receipts"}]}]}'
+old_client get-filters "$CAROL_OLD_TOKEN" >"$WORK/carol-filters.json"
+pass "old webmail up on its own: bob@example.org signed in, alice@example.com added with her stored password; carol@example.net signed in with her Stalwart password, which it stores, and saved a filter in Stalwart"
 
-log "Moving it into a new install of example.net"
+# What the copy must reproduce, read just before the window.
+client snapshot 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD" >"$WORK/carol-before.json"
+client snapshot 192.0.2.30 1143 none dave@example.net "$DAVE_PASSWORD" >"$WORK/dave-before.json"
+client snapshot 192.0.2.30 1143 none erin@team.example.net "$ERIN_PASSWORD" >"$WORK/erin-before.json"
+
+# --- The window ---
+
+log "Window 1: inbound stopped; Stalwart keeps only IMAP and its web interface, on loopback, for the copy"
+WINDOW_START=$(date +%s)
+moved docker exec stalwart sh /stalwart.sh listeners window
+stalwart_restart
+client closed 192.0.2.30 25 465 993 4190 1143 1587
+moved docker run --rm --network host -v /src/test/client.py:/client.py:ro -e CA_FILE=/work/ca.pem -v /work:/work \
+	"$SITE_IMAGE" python /client.py find 127.0.0.1 1143 none carol@example.net "$CAROL_PASSWORD" "sim before $MOVE_STAMP"
+pass "Stalwart restarted with its mail ports closed from outside; its IMAP answers on loopback"
+
+log "Window 2: the proxy stopped, kept installed"
+moved docker update --restart no proxy >/dev/null
+moved docker stop proxy >/dev/null
+pass "the proxy stopped and kept from starting again; the webmail behind it still runs on loopback"
+
+log "Window 3: moving the webmail into a new install of example.net, with the sites the proxy served"
 refused moved "the webmail in $OLD is still running" --domain example.net --webmail-from "$OLD"
 old_stack stop backend
 old_fingerprint >"$WORK/old-before.sum"
 refused moved "--admin and --webmail-from don't go together" --domain example.net --webmail-from "$OLD" --admin bob@example.net
 moved sh -c '! test -e /opt/imapio' || die "a refused move wrote files"
-install moved 1 192.0.2.10 --domain example.net --webmail-from "$OLD"
+install moved 1 192.0.2.10 --domain example.net --webmail-from "$OLD" \
+	--forward snappy.example.net=http://127.0.0.1:8888 --redirect oldmail.example.net=https://mail.example.net/
 ! grep -q 'setup?code=' "$WORK/moved-1.log" || die "the move printed a setup link"
 grep -q '^Setup is finished' "$WORK/moved-1.log" || die "the move did not say setup is finished"
-grep -q '^Database: 1 people, 2 mailboxes, 1 administrators$' "$WORK/moved-1.log" || die "the move did not bring the database"
+grep -q '^Database: 2 people, 3 mailboxes, 1 administrators$' "$WORK/moved-1.log" || die "the move did not bring the database"
 grep -q 'left out: the servers entry for example.net; .*, with that entry.s brand$' "$WORK/moved-1.log" ||
 	die "the old entry for the install's own domain was not replaced"
 grep -q 'carried: the servers entry for example.org$' "$WORK/moved-1.log" || die "example.org's entry was not carried"
+grep -q 'carried: the servers entry for team.example.net$' "$WORK/moved-1.log" || die "team.example.net's entry was not carried"
 grep -q '^Config: brands copied$' "$WORK/moved-1.log" || die "the brand files were not copied"
-grep -q '^  example.net added to who may sign in$' "$WORK/moved-1.log" || die "example.net may not sign in"
+grep -q '^Site: *https://snappy.example.net (forward to http://127.0.0.1:8888/)$' "$WORK/moved-1.log" ||
+	die "the forwarded site is not listed"
 [ "$(moved sh -c "grep -c 'host: \"mail.example.net\", port: 143' /opt/imapio/config/imapio.yaml")" = 2 ] ||
 	die "example.net does not go to the install's mail server"
 moved grep -q 'name: "Example Net Mail"' /opt/imapio/config/imapio.yaml || die "example.net's brand was lost"
 moved cmp "$OLD/keys/keyset.json" /opt/imapio/keys/keyset.json || die "the keyset was not carried"
-pass "moved in: database loaded and migrated, keyset and brand files copied, the operator file merged with example.net given to mox; no setup link"
+pass "moved in: database loaded and migrated, keyset and brand files copied, the operator file merged with example.net given to mox, team.example.net's entry carried; the sites listed; no setup link"
 
-log "Checking the moved webmail over HTTPS"
-records "$WORK/moved-1.log" >>"$WORK/zones/example.net.records"
-write_zone example.net
-await_dns mail.example.net 192.0.2.30
-await_dns admin.example.net 192.0.2.30
+log "Window 4: no setup for a moved webmail; checking it over HTTPS (its hosts' records were already there)"
 client wait-https https://mail.example.net/healthz https://admin.example.net/healthz
 client_at mail.example.net setup-done
 client_at mail.example.net brand bob@example.org "$BOB_PASSWORD" "Example Org Mail"
 MOVED_TOKEN=$(client_at mail.example.net login bob@example.org "$BOB_PASSWORD")
 client_at mail.example.net account-opens "$MOVED_TOKEN" alice@example.com
-client_at admin.example.net login bob@example.org "$BOB_PASSWORD" >/dev/null
+ADMIN_TOKEN=$(client_at admin.example.net login bob@example.org "$BOB_PASSWORD")
 pass "bob signs in with the same password and is still administrator, on admin.example.net; alice's stored password opens her mailbox; the brand and its logo show"
 
 old_fingerprint >"$WORK/old-after.sum"
 diff "$WORK/old-before.sum" "$WORK/old-after.sum" || die "the move changed the old webmail's data"
 pass "the old webmail's files and database are as they were"
+
+log "Window 5: team.example.net added in the admin app"
+client_at admin.example.net add-domain "$ADMIN_TOKEN" team.example.net
+pass "team.example.net added through the admin API; nothing published yet"
+
+log "Window 6: importing both domains from Stalwart's loopback IMAP, as each mailbox through the mover account"
+SOURCE='"source": {"host": "127.0.0.1", "port": 1143, "tls": "none"}'
+LOGIN="\"kind\": \"master\", \"user\": \"mover@example.net\", \"password\": \"$MOVER_PASSWORD\", \"form\": \"target%master\""
+CONTACTS='"contacts": "http://127.0.0.1:8080/dav/card"'
+client_at admin.example.net import "$ADMIN_TOKEN" \
+	"{$SOURCE, \"login\": {$LOGIN, \"mailboxes\": [\"carol@example.net\", \"dave@example.net\"]}, \"domain\": \"example.net\", $CONTACTS}" \
+	'{"carol@example.net": {"password": "kept", "contacts": 3}, "dave@example.net": {"password": "reset", "contacts": 0}}'
+client_at admin.example.net import "$ADMIN_TOKEN" \
+	"{$SOURCE, \"login\": {$LOGIN, \"mailboxes\": [\"erin@team.example.net\"]}, \"domain\": \"team.example.net\", $CONTACTS}" \
+	'{"erin@team.example.net": {"password": "reset", "contacts": 0}}'
+DAVE_NEW_PASSWORD=sim-$(date +%s)-dave-new
+ERIN_NEW_PASSWORD=sim-$(date +%s)-erin-new
+client_at admin.example.net set-password "$ADMIN_TOKEN" dave@example.net "$DAVE_NEW_PASSWORD"
+client_at admin.example.net set-password "$ADMIN_TOKEN" erin@team.example.net "$ERIN_NEW_PASSWORD"
+pass "both domains imported, every message copied; carol's password carried from the webmail, dave and erin listed for reset and given passwords in the admin app; carol's 3 cards copied"
+
+log "team.example.net's carried servers entry still sends its people to Stalwart"
+client_at mail.example.net login-fails erin@team.example.net "$ERIN_NEW_PASSWORD"
+moved sh -s <<'EOF'
+f=/opt/imapio/config/imapio.yaml
+awk '/^  - domains: \["team\.example\.net"\]$/ { skip = 1; next } skip && /^    / { next } { skip = 0; print }' "$f" >"$f.new"
+cat "$f.new" >"$f"
+rm "$f.new"
+EOF
+! moved grep -q 'domains: \["team.example.net"\]' /opt/imapio/config/imapio.yaml || die "the entry is still there"
+moved sh -c 'cd /opt/imapio && docker compose restart backend' >/dev/null 2>&1
+client fetch https://mail.example.net/healthz >/dev/null
+client_at mail.example.net login erin@team.example.net "$ERIN_NEW_PASSWORD" >/dev/null
+pass "erin was refused while the entry pointed at Stalwart; with it taken out of imapio.yaml and the webmail restarted, she signs in through mox"
+
+log "Window 7 and 8: the alias and carol's filters made again"
+client_at admin.example.net add-address "$ADMIN_TOKEN" carol@example.net info@example.net
+CAROL_TOKEN=$(client_at mail.example.net login carol@example.net "$CAROL_PASSWORD")
+client_at mail.example.net contacts "$CAROL_TOKEN" "Sim Contact 1" "Sim Contact 2" "Sim Contact 3"
+client_at mail.example.net no-filters "$CAROL_TOKEN"
+client_at mail.example.net set-filters "$CAROL_TOKEN" "$(cat "$WORK/carol-filters.json")"
+pass "carol signs in to the webmail with her password unchanged, her 3 cards in her address book; info@example.net is hers again; her filters, which the import does not carry, saved again from the rules the old webmail showed"
+
+log "Window 9 and 10: the records of both domains published, Stalwart stopped"
+records "$WORK/moved-1.log" >"$WORK/zones/example.net.new"
+client_at admin.example.net records "$ADMIN_TOKEN" team.example.net >>"$WORK/zones/example.net.new"
+moved_zone "$WORK/zones/example.net.new"
+await_dns mta-sts.team.example.net 192.0.2.30
+moved docker update --restart no stalwart >/dev/null
+moved docker stop stalwart >/dev/null
+pass "records from the install and the admin app published; Stalwart stopped and kept from starting again"
+
+log "Checking the moved mailboxes against Stalwart's"
+client snapshot mail.example.net 993 tls carol@example.net "$CAROL_PASSWORD" >"$WORK/carol-after.json"
+client snapshot mail.example.net 993 tls dave@example.net "$DAVE_NEW_PASSWORD" >"$WORK/dave-after.json"
+client snapshot mail.example.net 993 tls erin@team.example.net "$ERIN_NEW_PASSWORD" >"$WORK/erin-after.json"
+for who in carol dave erin; do
+	diff "$WORK/$who-before.json" "$WORK/$who-after.json" || die "$who's mail differs from Stalwart's"
+done
+pass "carol, dave and erin have the same folders as at Stalwart (Sent, Junk and Drafts by their use), the same messages, flags, keywords and internal dates"
+
+log "Mail in and out for both domains"
+client send mail.example.org bob@example.org "$BOB_PASSWORD" carol@example.net "sim in net $MOVE_STAMP"
+client send mail.example.org bob@example.org "$BOB_PASSWORD" erin@team.example.net "sim in team $MOVE_STAMP"
+client send mail.example.org bob@example.org "$BOB_PASSWORD" info@example.net "sim in alias $MOVE_STAMP"
+client expect mail.example.net carol@example.net "$CAROL_PASSWORD" "sim in net $MOVE_STAMP" example.org
+client expect mail.example.net erin@team.example.net "$ERIN_NEW_PASSWORD" "sim in team $MOVE_STAMP" example.org
+client expect mail.example.net carol@example.net "$CAROL_PASSWORD" "sim in alias $MOVE_STAMP"
+client send mail.example.net carol@example.net "$CAROL_PASSWORD" bob@example.org "sim out net $MOVE_STAMP"
+client expect mail.example.org bob@example.org "$BOB_PASSWORD" "sim out net $MOVE_STAMP" example.net
+client send mail.example.net erin@team.example.net "$ERIN_NEW_PASSWORD" bob@example.org "sim out team $MOVE_STAMP"
+client expect mail.example.org bob@example.org "$BOB_PASSWORD" "sim out team $MOVE_STAMP" team.example.net
+pass "mail in to example.net, team.example.net and the alias; out from both with DKIM, SPF and DMARC passing"
+
+log "The sites the proxy served, and carol's filter"
+client site https://snappy.example.net/ "existing site"
+client redirect "https://oldmail.example.net/inbox?x=1" "https://mail.example.net/inbox?x=1"
+client_at mail.example.net filter-delivery "$CAROL_TOKEN" carol@example.net "$CAROL_PASSWORD" Receipts \
+	mail.example.org bob@example.org "$BOB_PASSWORD" "sim receipt $MOVE_STAMP" "sim hello $MOVE_STAMP"
+pass "snappy.example.net forwarded by mox to the webmail on loopback, oldmail.example.net redirected keeping the path; carol's filter files mail from outside at mox"
+pass "the window, from stopping inbound to the last check, took $(($(date +%s) - WINDOW_START))s"
+
+# --- The rollback ---
+
+log "Rollback: the install stopped; Stalwart, the proxy and the old webmail started; the old records back"
+ROLLBACK_START=$(date +%s)
+moved sh -c 'cd /opt/imapio && docker compose down' >/dev/null 2>&1
+moved docker update --restart unless-stopped stalwart proxy >/dev/null
+moved docker start stalwart >/dev/null
+stalwart_up
+moved docker exec stalwart sh /stalwart.sh listeners production
+stalwart_restart
+moved docker start proxy >/dev/null
+old_stack up -d
+moved_zone "$WORK/zones/example.net.old"
+client smtp-deliver mail.example.net bob@example.org carol@example.net "sim rollback $MOVE_STAMP"
+client find 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD" "sim rollback $MOVE_STAMP"
+pass "rollback: mail delivered at Stalwart again $(($(date +%s) - ROLLBACK_START))s after the install was stopped"
+client fetch http://snappy.example.net/ | grep -qx 'existing site' || die "the proxy does not serve the site again"
+old_webmail_up
+old_client login carol@example.net "$CAROL_PASSWORD" >/dev/null
+pass "after the rollback the proxy serves the site again and carol signs in to the old webmail against Stalwart"
 
 # --- The admin secret never shows -----------------------------------------------------------------
 

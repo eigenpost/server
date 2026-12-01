@@ -159,14 +159,26 @@ client gets each over HTTPS with a valid certificate, the forwarded site sees th
 client's address in `X-Forwarded-For`, and the redirect keeps the path. Sites on the mail host, an
 admin host or mox's admin port, and a non-HTTP URL, are refused before anything is written; the
 upgrade keeps `sites.conf`; the unattended server's re-run changes one redirect to a page and adds
-another. A third server runs the webmail on its own, its previous release (`OLD_WEBMAIL_IMAGE`, the
-current image when that can't be pulled) with Postgres, keys and an operator file with a brand, signed
-in to the other two servers' mailboxes through a small relay that hands their TLS ports to it in plain,
-then moves into a new install of `example.net` with `--webmail-from`: the install refuses while the old
-webmail runs, and with `--admin`; afterwards its person signs in over HTTPS with the same password and
-is still administrator, on the default admin host, a mailbox added before the move opens with its
+another. A third server is a production server before its move. It runs the webmail on its own, its
+previous release (`OLD_WEBMAIL_IMAGE`, the current image when that can't be pulled) with Postgres, keys
+and an operator file with a brand, signed in to the other two servers' mailboxes through a small relay
+that hands their TLS ports to it in plain; Stalwart 0.16 (`test/stalwart.sh`) with `example.net` and
+`team.example.net`, three mailboxes with mail in several folders, flags and dates, an address book, an
+alias and an account allowed to sign in as any mailbox; and Caddy on 80 and 443 in front of another
+webmail on loopback. A mailbox of Stalwart's is signed in to the webmail, which stores its password, and
+has a filter. The move follows the production runbook: Stalwart restarted with only IMAP and its web
+interface on loopback, Caddy stopped, the install with `--webmail-from`, `--forward` and `--redirect`
+(it refuses while the old webmail runs, and with `--admin`), `team.example.net` added and both domains
+imported through the admin API from Stalwart's loopback IMAP (`<mailbox>%<mover>`, contacts on),
+passwords set for the mailboxes listed for reset, the carried servers entry of the second domain taken
+out of `imapio.yaml`, the alias and the filter made again, the records published and Stalwart stopped.
+Then each mailbox's folders, messages, flags and dates match Stalwart's, the stored password signs in
+unchanged and the cards are in the address book, mail goes in and out for both domains and the alias,
+the filter files mail at mox, the forwarded site and the redirect work, the old webmail's person signs
+in with the same password and is still administrator, a mailbox added before the move opens with its
 stored password, the brand and its logo show, setup is not offered, and the old webmail's files and
-database are unchanged. It needs the
+database are unchanged. The rollback (install stopped, Stalwart's listeners back, Caddy and the old
+webmail started, the old records back) is timed until mail is delivered at Stalwart again. It needs the
 webmail image built from the webmail's current branch, `make webmail-image WEBMAIL_SRC=../imapio`, and
 Imapio's mox, `make mox-image MOX_SRC=../imapio-mox` (`imapio-mox:sieve`).
 
