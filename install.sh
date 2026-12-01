@@ -21,11 +21,14 @@
 #   IMAPIO_ACME_DIRECTORY   the certificate authority's ACME directory (default Let's Encrypt)
 #   IMAPIO_EXTRA_CA         a PEM file of extra certificate authorities mox trusts
 #   IMAPIO_WEBMAIL_IMAGE    the webmail image to run instead of the pinned one
+#   IMAPIO_MOX_IMAGE        the mox image to run instead of the pinned one
 #   IMAPIO_PORT25_CHECK     host[:port] the outbound port 25 check connects to
 
 set -eu
 
-# The versions this bundle runs. Changing them here and re-running is the upgrade.
+# The versions this bundle runs. Changing them here and re-running is the upgrade. mox is upstream's
+# until Imapio's build with Sieve is published; a mox that offers ManageSieve gets it enabled, and the
+# webmail's filters and auto-reply with it.
 MOX_IMAGE_PIN=r.xmox.nl/mox:v0.0.15
 WEBMAIL_IMAGE_PIN=ghcr.io/imapio/webmail:0.6.0
 POSTGRES_IMAGE_PIN=postgres:16.6-alpine
@@ -233,6 +236,7 @@ chmod 644 "$DIR/compose.yaml"
 rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 
 WEBMAIL_IMAGE=${IMAPIO_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE_PIN}
+MOX_IMAGE=${IMAPIO_MOX_IMAGE:-$MOX_IMAGE_PIN}
 
 step "Settings"
 if [ -f "$DIR/.env" ]; then
@@ -240,7 +244,7 @@ if [ -f "$DIR/.env" ]; then
 	# Only the image lines change, and the admin hosts when one was added; everything else stays as
 	# generated.
 	sed -i \
-		-e "s|^MOX_IMAGE=.*|MOX_IMAGE=$MOX_IMAGE_PIN|" \
+		-e "s|^MOX_IMAGE=.*|MOX_IMAGE=$MOX_IMAGE|" \
 		-e "s|^WEBMAIL_IMAGE=.*|WEBMAIL_IMAGE=$WEBMAIL_IMAGE|" \
 		-e "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN|" \
 		-e "s|^IMAPIO_ADMIN_HOSTS=.*|IMAPIO_ADMIN_HOSTS=$(printf '%s' "$ADMIN_HOSTS" | tr ' ' ',')|" \
@@ -253,7 +257,7 @@ else
 	cat >"$DIR/.env" <<EOF
 # Written once by install.sh. Back it up with the rest of this folder; the master key and keys/ are
 # needed to read the stored passwords. Re-running install.sh changes only the image lines.
-MOX_IMAGE=$MOX_IMAGE_PIN
+MOX_IMAGE=$MOX_IMAGE
 WEBMAIL_IMAGE=$WEBMAIL_IMAGE
 POSTGRES_IMAGE=$POSTGRES_IMAGE_PIN
 
@@ -342,8 +346,40 @@ dkim_b=$(dkim_key b)
 selector_a=${dkim_a%%._domainkey.*}
 selector_b=${dkim_b%%._domainkey.*}
 
+# ManageSieve, for the webmail's filters and auto-reply, when this mox offers it: on 4190 with STARTTLS
+# for mail apps, and plain on loopback for the webmail, like its IMAP.
+SIEVE=
+if moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q 'ManageSieve:'; then
+	SIEVE=1
+fi
+sieve_listener() {
+	say "${T}${T}ManageSieve:"
+	say "${T}${T}${T}Enabled: true"
+	[ "$1" = public ] || say "${T}${T}${T}NoRequireSTARTTLS: true"
+}
+
 if [ -f "$MOXCONF/mox.conf" ]; then
 	say "mox.conf kept"
+	# A mox that now offers ManageSieve gets it in a mox.conf written before it did: on the public
+	# listener, before its IMAPS, and on the internal one, before its IMAP. mox checks the result.
+	if [ -n "$SIEVE" ] && ! grep -q 'ManageSieve:' "$MOXCONF/mox.conf"; then
+		cp "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-sieve"
+		while IFS= read -r line; do
+			case $line in
+			"${T}${T}IMAPS:") sieve_listener public ;;
+			"${T}${T}IMAP:") sieve_listener internal ;;
+			esac
+			printf '%s\n' "$line"
+		done <"$MOXCONF/mox.conf.before-sieve" >"$MOXCONF/mox.conf"
+		if moxrun mox mox config test >/dev/null 2>&1; then
+			rm "$MOXCONF/mox.conf.before-sieve"
+			say "mox.conf: ManageSieve enabled"
+		else
+			mv "$MOXCONF/mox.conf.before-sieve" "$MOXCONF/mox.conf"
+			SIEVE=
+			say "mox.conf: could not enable ManageSieve; left as it was. Add a ManageSieve listener by hand."
+		fi
+	fi
 else
 	{
 		say "# Written once by install.sh. mox reads it at start; edit, then restart mox."
@@ -379,6 +415,7 @@ else
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}IMAPS:"
 		say "${T}${T}${T}Enabled: true"
+		[ -z "$SIEVE" ] || sieve_listener public
 		say "${T}${T}AutoconfigHTTPS:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}MTASTSHTTPS:"
@@ -387,15 +424,16 @@ else
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}WebserverHTTPS:"
 		say "${T}${T}${T}Enabled: true"
-		say "# The webmail's side: loopback only. Plain IMAP and submission never leave this machine, and"
-		say "# the admin interface is never on a public address. mox's own webmail and account pages are"
-		say "# off, so the public site is the webmail's alone."
+		say "# The webmail's side: loopback only. Plain IMAP, submission and ManageSieve never leave this"
+		say "# machine, and the admin interface is never on a public address. mox's own webmail and account"
+		say "# pages are off, so the public site is the webmail's alone."
 		say "${T}internal:"
 		say "${T}${T}IPs:"
 		say "${T}${T}${T}- 127.0.0.1"
 		say "${T}${T}IMAP:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}NoRequireSTARTTLS: true"
+		[ -z "$SIEVE" ] || sieve_listener internal
 		say "${T}${T}Submission:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}NoRequireSTARTTLS: true"
@@ -524,8 +562,11 @@ chmod 400 "$DIR/config/mox-admin-password"
 # --- The webmail ----------------------------------------------------------------------------------
 
 step "Webmail"
+# The webmail reaches mox's ManageSieve as it reaches IMAP and submission: plain, on loopback.
+SIEVE_YAML="  sieve: {host: \"$MAIL_HOST\", port: 4190, tls: \"none\"}"
 hosts_yaml=$(for host in $ADMIN_HOSTS; do printf '"%s", ' "$host"; done | sed 's/, $//')
 config_changed=
+yaml_written=
 if [ -f "$DIR/config/imapio.yaml" ]; then
 	say "imapio.yaml kept"
 	# A host added on this run goes into the admin app's list, the only line a re-run may change.
@@ -575,6 +616,19 @@ EOF
 	chown 65532:65532 "$DIR/config/imapio.yaml"
 	chmod 400 "$DIR/config/imapio.yaml"
 	say "imapio.yaml written"
+	yaml_written=1
+fi
+# mox's ManageSieve, when mox offers it, goes into the bundled block after its smtp line: on a new
+# install as on a re-run after mox gained it.
+if [ -n "$SIEVE" ] && ! grep -q '^  sieve:' "$DIR/config/imapio.yaml"; then
+	sed -i "/^bundled:\$/,/^[^ ]/ s|^\(  smtp: .*\)\$|\1\n$SIEVE_YAML|" "$DIR/config/imapio.yaml"
+	grep -qxF "$SIEVE_YAML" "$DIR/config/imapio.yaml" ||
+		die "could not add ManageSieve to $DIR/config/imapio.yaml; add this line to bundled by hand: $SIEVE_YAML"
+	chown 65532:65532 "$DIR/config/imapio.yaml"
+	chmod 400 "$DIR/config/imapio.yaml"
+	# A running webmail reads it at its restart below; a new one at its first start.
+	[ -n "$yaml_written" ] || config_changed=1
+	say "imapio.yaml: filters and auto-reply through mox's ManageSieve"
 fi
 
 # --- Start ----------------------------------------------------------------------------------------

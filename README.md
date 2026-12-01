@@ -15,6 +15,9 @@ It asks two things, the mail domain and the mail server's host name (`mail.<doma
 takes them as flags (`--domain`, `--mail-host`, `--yes`; see `sh install.sh --help`). Everything goes
 into `/opt/imapio` (`--dir` to change it).
 
+Ports to open in a firewall in front of the server: 25 (mail in), 465 (submission), 993 (IMAPS), 80 and
+443 (the web and certificates), and 4190 (ManageSieve, for mail apps' filter editors) when mox offers it.
+
 At the end it prints the DNS records to set and a setup link, `https://<mail host>/setup?code=…`. Once
 the records are set, open it: the browser does the rest, the first administrator's mailbox, who may sign
 in, the admin app's addresses (any names, on any domain; mox gets their certificates) and the brand. The
@@ -40,7 +43,8 @@ Limits, stated plainly:
 ## Upgrade
 
 Run `install.sh` again from a newer release. It asks nothing, pulls the versions that release pins and
-restarts; every file it generated before stays as it is. It prints the records again, the admin app's
+restarts; every file it generated before stays as it is, except that a mox that now offers ManageSieve
+gets it turned on in `mox.conf` and the webmail's `bundled` block. It prints the records again, the admin app's
 addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
 on a re-run adds a host to those already there.
 
@@ -57,8 +61,14 @@ its own, which get their certificates through mox and serve the admin app, and f
 answers 404. It signs in as the administrator on an admin host and adds a mailbox through the admin
 API there, checks that the new mailbox's person is refused on the admin hosts, sends mail both ways and
 checks DKIM, SPF and DMARC, re-runs the install and checks nothing was lost and no code is printed,
-re-runs the unattended one to add an admin host, then tears it all down. It needs the webmail image
-built from the webmail's current branch: `make webmail-image WEBMAIL_SRC=../imapio`.
+saves filters and an auto-reply through the webmail's API and checks that a filtered message from
+outside lands in its folder, never in the inbox and with no new-mail event for it (the webmail's live
+events, which drive its notifications), that a forward reaches the outside mailbox with its DKIM
+signature valid, and that the auto-reply reaches it once for two messages, re-runs the install and
+checks nothing was lost and no code is printed, re-runs the unattended one to add an admin host and
+move it from upstream mox to Imapio's, which turns ManageSieve on, then tears it all down. It needs the
+webmail image built from the webmail's current branch, `make webmail-image WEBMAIL_SRC=../imapio`, and
+Imapio's mox, `make mox-image MOX_SRC=../imapio-mox` (`imapio-mox:sieve`).
 
 `make lint` runs shellcheck.
 
@@ -89,9 +99,9 @@ has neither in use.
 
 ### mox's private side is loopback only
 
-mox has two listeners. `public`, on the server's addresses: SMTP 25, submission 465, IMAPS 993, and the
-web on 80 and 443. `internal`, on `127.0.0.1` only: plain IMAP 143 and submission 587 for the webmail,
-and the admin and account interfaces on 1080. The admin interface is never on a public address. mox
+mox has two listeners. `public`, on the server's addresses: SMTP 25, submission 465, IMAPS 993,
+ManageSieve 4190 with STARTTLS, and the web on 80 and 443. `internal`, on `127.0.0.1` only: plain IMAP
+143, submission 587 and ManageSieve 4190 for the webmail, and the admin and account interfaces on 1080. The admin interface is never on a public address. mox
 answers its admin interface only to its own host name, `localhost` or an address, so the webmail's
 container maps the mail host's name to `127.0.0.1` (`extra_hosts`) and reaches mox as
 `http://<mail host>:1080/admin/`. Plain IMAP and submission never leave the machine, and they work
@@ -144,3 +154,12 @@ For the simulation, `IMAPIO_ACME_DIRECTORY` points mox at Pebble and `IMAPIO_EXT
 Pebble's roots, which mox adds to the system's (`TLS.CA` in `mox.conf`). mox then trusts Pebble for the
 ACME directory, MTA-STS policies and SMTP to the other server. The webmail needs none of it: it talks
 to mox in plain over loopback.
+
+### mox with Sieve
+
+`MOX_IMAGE_PIN` is upstream mox until Imapio's build with Sieve (`ghcr.io/imapio/mox`) is published;
+`IMAPIO_MOX_IMAGE` runs another image. The install asks the image whether it knows a ManageSieve listener
+(`mox config describe-static`) and only then writes one, since upstream mox refuses a `mox.conf` naming
+it. With it, the webmail's `bundled.sieve` names the loopback listener, and the webmail's filters and
+auto-reply run in mox at delivery. The pinned webmail must know `bundled.sieve` (newer than 0.6.0)
+before the pin moves to a mox with Sieve.

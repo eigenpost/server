@@ -38,8 +38,9 @@ services:
       retries: 30
     restart: unless-stopped
 
-  # Takes 25, 465 and 993 for mail and 80 and 443 for the web on the public addresses, and IMAP,
-  # submission and its admin interface on loopback (mox/config/mox.conf).
+  # Takes 25, 465, 993 and 4190 (ManageSieve, when the image has it) for mail and 80 and 443 for the
+  # web on the public addresses, and IMAP, submission, ManageSieve and its admin interface on loopback
+  # (mox/config/mox.conf).
   mox:
     <<: *logging
     image: ${MOX_IMAGE}

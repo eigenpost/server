@@ -19,6 +19,20 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
     client.py setup-closed CODE                         require setup to be over and the code to answer 404
     client.py send HOST USER PASSWORD TO SUBJECT        send over submission (465)
     client.py closed HOST PORT...                       fail if any port answers from outside
+    client.py sieve-starttls HOST                       require ManageSieve on 4190 with a valid certificate
+                                                        after STARTTLS
+    client.py set-filters TOKEN JSON                    save filter rules through the webmail and make them
+                                                        the active script
+    client.py set-auto-reply TOKEN JSON                 save the auto-reply through the webmail
+    client.py filters-available TOKEN                   require the filters to be offered
+    client.py filter-delivery TOKEN USER PASSWORD FOLDER SENDER_HOST SENDER SENDER_PASSWORD FILTERED PLAIN
+                                                        watch USER's inbox through the webmail's live events,
+                                                        send FILTERED and require it in FOLDER only, with no new
+                                                        mail event for the inbox; then send PLAIN and require
+                                                        it in the inbox with one
+    client.py count HOST USER PASSWORD SUBJECT N SECONDS
+                                                        require exactly N messages with SUBJECT in the inbox,
+                                                        still N after SECONDS
     client.py expect HOST USER PASSWORD SUBJECT [FROM_DOMAIN]
                                                         wait for the message over IMAP (993); with
                                                         FROM_DOMAIN, require DKIM, SPF and DMARC to pass
@@ -27,11 +41,13 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
 import imaplib
 import json
 import os
+import queue
 import re
 import smtplib
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -241,8 +257,7 @@ def cmd_setup_closed(args):
     print("setup done; the code answers 404 not_found")
 
 
-def cmd_send(args):
-    host, user, password, to, subject = args
+def send(host, user, password, to, subject):
     message = EmailMessage()
     message["From"] = user
     message["To"] = to
@@ -260,6 +275,178 @@ def cmd_send(args):
                 fail(f"send from {user} via {host}: {err}")
             time.sleep(3)
     print(f"sent {subject!r} from {user} to {to}")
+
+
+def cmd_send(args):
+    send(*args)
+
+
+def subjects(host, user, password, folder):
+    """The subjects of the messages in a folder, None when it doesn't exist."""
+    with imaplib.IMAP4_SSL(host, 993, ssl_context=context(), timeout=30) as imap:
+        imap.login(user, password)
+        status, _ = imap.select(f'"{folder}"', readonly=True)
+        if status != "OK":
+            return None
+        _, found = imap.search(None, "ALL")
+        out = []
+        for num in found[0].split():
+            _, parts = imap.fetch(num, "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+            header = BytesHeaderParser().parsebytes(parts[0][1])
+            out.append(str(header.get("Subject", "")).strip())
+        return out
+
+
+def cmd_count(args):
+    host, user, password, subject, want, seconds = args
+    want, seconds = int(want), int(seconds)
+    deadline = time.time() + WAIT_SECONDS
+    while (subjects(host, user, password, "INBOX") or []).count(subject) < want:
+        if time.time() > deadline:
+            fail(f"fewer than {want} {subject!r} for {user} within {WAIT_SECONDS}s")
+        time.sleep(3)
+    time.sleep(seconds)
+    got = (subjects(host, user, password, "INBOX") or []).count(subject)
+    if got != want:
+        fail(f"{got} {subject!r} for {user}, want {want}")
+    print(f"{user} has {want} {subject!r}, still after {seconds}s")
+
+
+def cmd_sieve_starttls(args):
+    (host,) = args
+    with socket.create_connection((host, 4190), timeout=30) as raw:
+        f = raw.makefile("rb")
+        greeting = []
+        while True:
+            line = f.readline().decode().strip()
+            greeting.append(line)
+            if line.startswith(("OK", "NO", "BYE")) or not line:
+                break
+        if not greeting[-1].startswith("OK") or '"STARTTLS"' not in greeting:
+            fail(f"{host}:4190 greeting: {greeting}")
+        raw.sendall(b"STARTTLS\r\n")
+        answer = f.readline().decode().strip()
+        if not answer.startswith("OK"):
+            fail(f"{host}:4190 STARTTLS: {answer}")
+        with context().wrap_socket(raw, server_hostname=host) as tls:
+            tf = tls.makefile("rb")
+            capabilities = []
+            while True:
+                line = tf.readline().decode().strip()
+                capabilities.append(line)
+                if line.startswith(("OK", "NO", "BYE")) or not line:
+                    break
+            if not any(c.startswith('"SASL"') and "PLAIN" in c for c in capabilities):
+                fail(f"{host}:4190 after STARTTLS: {capabilities}")
+    print(f"{host}:4190 answers ManageSieve; STARTTLS with a valid certificate, then SASL offered")
+
+
+def account_id(token):
+    status, body = api("GET", "/api/v1/accounts", token)
+    if status != 200:
+        fail(f"GET accounts: {status} {body}")
+    return body["accounts"][0]["id"]
+
+
+def cmd_set_filters(args):
+    token, rules = args
+    account = account_id(token)
+    body = require("PUT filters", api("PUT", f"/api/v1/accounts/{account}/filters", token, json.loads(rules)), 200)
+    if not body.get("active"):
+        body = require("activate filters", api("POST", f"/api/v1/accounts/{account}/filters/activate", token), 200)
+    if not body.get("active"):
+        fail(f"filters not active: {body}")
+    print(f"filters saved and active: {[rule['name'] for rule in body['rules']]}")
+
+
+def cmd_set_auto_reply(args):
+    token, value = args
+    account = account_id(token)
+    body = require("PUT auto-reply", api("PUT", f"/api/v1/accounts/{account}/auto-reply", token, json.loads(value)),
+                   200)
+    print(f"auto-reply: on={body.get('on')} subject={body.get('subject')!r}")
+
+
+def cmd_filters_available(args):
+    (token,) = args
+    account = require("GET accounts", api("GET", "/api/v1/accounts", token), 200)["accounts"][0]
+    features = account.get("features")
+    if features != {"filters": True, "autoReply": True}:
+        fail(f"features: {features}")
+    require("GET filters", api("GET", f"/api/v1/accounts/{account['id']}/filters", token), 200)
+    print(f"filters and auto-reply offered: {features}")
+
+
+def watch_events(token, account, folder, events):
+    """Reads the webmail's live events for folder into the queue events, as (name, data) pairs; a
+    ("connected", None) first."""
+    url = f"https://{os.environ['WEBMAIL_HOST']}/api/v1/accounts/{account}/events?folder={folder}"
+    request = urllib.request.Request(url)
+    request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with opener().open(request, timeout=WAIT_SECONDS) as response:
+            name = None
+            for raw in response:
+                line = raw.decode().rstrip("\r\n")
+                if line == ": connected":
+                    events.put(("connected", None))
+                elif line.startswith("event: "):
+                    name = line[len("event: "):]
+                elif line.startswith("data: ") and name:
+                    events.put((name, json.loads(line[len("data: "):])))
+                    name = None
+    except (urllib.error.URLError, OSError) as err:
+        events.put(("error", str(err)))
+
+
+def next_event(events, until, wanted):
+    """The next event named in wanted before the time until, or None."""
+    while True:
+        left = until - time.time()
+        if left <= 0:
+            return None
+        try:
+            name, data = events.get(timeout=left)
+        except queue.Empty:
+            return None
+        if name == "error":
+            fail(f"live events: {data}")
+        if name in wanted:
+            return name, data
+
+
+def cmd_filter_delivery(args):
+    token, user, password, folder, sender_host, sender, sender_password, filtered, plain = args
+    host = os.environ["WEBMAIL_HOST"]
+    account = account_id(token)
+    events = queue.Queue()
+    threading.Thread(target=watch_events, args=(token, account, "INBOX", events), daemon=True).start()
+    if next_event(events, time.time() + 60, {"connected"}) is None:
+        fail("the inbox's live events did not connect")
+
+    send(sender_host, sender, sender_password, user, filtered)
+    deadline = time.time() + WAIT_SECONDS
+    while filtered not in (subjects(host, user, password, folder) or []):
+        if time.time() > deadline:
+            fail(f"{filtered!r} did not reach {folder} within {WAIT_SECONDS}s")
+        time.sleep(3)
+    print(f"{user} has {filtered!r} in {folder}")
+    # The webmail watches the inbox over IMAP; a message there would show within seconds.
+    event = next_event(events, time.time() + 15, {"new"})
+    if event is not None:
+        fail(f"a new mail event for the inbox while the message was filed in {folder}: {event}")
+    if filtered in (subjects(host, user, password, "INBOX") or []):
+        fail(f"{filtered!r} is in the inbox too")
+    print(f"no new mail event for the inbox in 15s, and {filtered!r} is not in it")
+
+    # The watch works: a message the filters don't touch raises one.
+    send(sender_host, sender, sender_password, user, plain)
+    event = next_event(events, time.time() + WAIT_SECONDS, {"new"})
+    if event is None:
+        fail(f"no new mail event for {plain!r} within {WAIT_SECONDS}s")
+    if plain not in (subjects(host, user, password, "INBOX") or []):
+        fail(f"{plain!r} is not in the inbox")
+    print(f"{plain!r} arrived in the inbox with a new mail event: {event[1]}")
 
 
 def cmd_expect(args):
@@ -325,6 +512,12 @@ COMMANDS = {
     "send": cmd_send,
     "expect": cmd_expect,
     "closed": cmd_closed,
+    "sieve-starttls": cmd_sieve_starttls,
+    "set-filters": cmd_set_filters,
+    "set-auto-reply": cmd_set_auto_reply,
+    "filters-available": cmd_filters_available,
+    "filter-delivery": cmd_filter_delivery,
+    "count": cmd_count,
 }
 
 if __name__ == "__main__":

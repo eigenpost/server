@@ -3,11 +3,14 @@
 # from nothing, their printed records go into the DNS, Pebble issues the certificates, the server under
 # test is set up through its printed setup link as a browser would (the first administrator, who may sign
 # in, the admin app's addresses), the administrator adds a mailbox through the dashboard's API, mail goes
-# out and comes back signed, and a second run of the install upgrades without losing anything. The other
-# server installs unattended, with --admin. Everything is torn down at the end; KEEP=1 keeps it.
+# out and comes back signed, filters, the auto-reply and forwarding set through the webmail act on mail
+# from outside, and a second run of the install upgrades without losing anything. The other server
+# installs unattended, with --admin, first with upstream mox and then, on its re-run, with Imapio's mox,
+# which turns ManageSieve on. Everything is torn down at the end; KEEP=1 keeps it.
 #
-# Needs Docker with the compose plugin, and the webmail image in $WEBMAIL_IMAGE (default
-# imapio-webmail:dev; `make webmail-image` builds it). Internet is needed only to pull missing images.
+# Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default imapio-webmail:dev;
+# `make webmail-image` builds it) and Imapio's mox in $MOX_IMAGE (default imapio-mox:sieve; `make
+# mox-image` builds it). Internet is needed only to pull missing images.
 
 set -eu
 
@@ -15,9 +18,10 @@ TEST=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$TEST")
 WORK=$TEST/work
 WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-imapio-webmail:dev}
+MOX_IMAGE=${MOX_IMAGE:-imapio-mox:sieve}
 
 pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
-MOX_IMAGE=$(pin MOX_IMAGE_PIN)
+UPSTREAM_MOX_IMAGE=$(pin MOX_IMAGE_PIN)
 POSTGRES_IMAGE=$(pin POSTGRES_IMAGE_PIN)
 
 START=$(date +%s)
@@ -102,7 +106,9 @@ log "Preflight"
 docker compose version >/dev/null || die "docker compose is needed"
 docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 ||
 	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../imapio"
-for image in "$MOX_IMAGE" "$POSTGRES_IMAGE"; do
+docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
+	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../imapio-mox"
+for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
 sim --profile tools down -v --remove-orphans >/dev/null 2>&1 || log "nothing left from an earlier run"
@@ -166,7 +172,7 @@ await_dns mail.example.com 192.0.2.10
 pass "simulated internet up"
 
 log "Loading the images into the servers (they have no internet)"
-docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE"
+docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE"
 for box in server outside; do sim exec -T "$box" docker load -i /work/images.tar; done
 rm -f "$WORK/images.tar"
 
@@ -180,6 +186,7 @@ pass "test CA trusted"
 # --- 1. Install from nothing ----------------------------------------------------------------------
 
 # Runs install.sh on server $1, with the remaining arguments, and keeps its output in work/$1-$2.log.
+# It runs the mox image in $INSTALL_MOX_IMAGE, Imapio's unless set.
 install() {
 	box=$1
 	run=$2
@@ -190,6 +197,7 @@ install() {
 		-e IMAPIO_ACME_DIRECTORY=https://pebble:14000/dir \
 		-e IMAPIO_EXTRA_CA=/work/ca.pem \
 		-e IMAPIO_WEBMAIL_IMAGE="$WEBMAIL_IMAGE" \
+		-e IMAPIO_MOX_IMAGE="${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" \
 		-e IMAPIO_PORT25_CHECK="$port25" \
 		"$box" sh /src/install.sh --yes "$@" >"$WORK/$box-$run.log" 2>&1 || status=$?
 	cat "$WORK/$box-$run.log"
@@ -211,13 +219,15 @@ add_record() {
 	write_zone "$3"
 }
 
-log "Installing example.org on the outside server, unattended"
-install outside 1 192.0.2.10 --domain example.org --admin bob@example.org
+log "Installing example.org on the outside server, unattended, with upstream mox"
+INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org
+sim exec -T outside sh -c '! grep -q ManageSieve: /opt/imapio/mox/config/mox.conf && ! grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
+	die "ManageSieve configured for a mox without it"
 grep -q 'Outbound port 25: BLOCKED' "$WORK/outside-1.log" || die "a closed port 25 was not reported"
 BOB_PASSWORD=$(password "$WORK/outside-1.log")
 [ -n "$BOB_PASSWORD" ] || die "no one-time password printed for --admin"
 ! grep -q 'setup?code=' "$WORK/outside-1.log" || die "an unattended install printed a setup link"
-pass "outside installed with --admin: one-time password, no setup link; closed port 25 reported and not fatal"
+pass "outside installed with --admin and upstream mox: one-time password, no setup link, no ManageSieve; closed port 25 reported and not fatal"
 
 log "Installing example.com on the server under test, with only its domain"
 install server 1 192.0.2.20 --domain example.com
@@ -262,6 +272,8 @@ log "Checking that only mox faces the network"
 # The admin and account interfaces, plain IMAP and submission, the webmail and the database.
 client closed mail.example.com 1080 143 587 8090 5432
 pass "admin interface, plain mail ports, webmail and database closed from outside"
+client sieve-starttls mail.example.com
+pass "ManageSieve answers from outside on 4190, with STARTTLS and a valid certificate"
 
 # --- 3. Setup in the browser ----------------------------------------------------------------------
 
@@ -325,6 +337,39 @@ client send mail.example.org bob@example.org "$BOB_PASSWORD" alice@example.com "
 client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "$IN_SUBJECT" example.org
 pass "mail in arrived with DKIM, SPF and DMARC passing"
 
+# --- Filters, auto-reply and forwarding ----------------------------------------------------------
+
+STAMP=$(date +%s)
+ALICE_TOKEN=$(client login alice@example.com "$ALICE_PASSWORD")
+client filters-available "$ALICE_TOKEN"
+
+log "Filters set through the webmail: receipts to a folder, a forward to the outside"
+client set-filters "$ALICE_TOKEN" '{"rules": [
+	{"id": "r1", "name": "Receipts", "on": true, "match": "all",
+	 "conditions": [{"field": "subject", "op": "contains", "value": "sim receipt"}],
+	 "actions": [{"type": "move", "folder": "Receipts"}]},
+	{"id": "r2", "name": "Forward", "on": true, "match": "all",
+	 "conditions": [{"field": "subject", "op": "contains", "value": "sim forward"}],
+	 "actions": [{"type": "forward", "address": "bob@example.org"}]}]}'
+client filter-delivery "$ALICE_TOKEN" alice@example.com "$ALICE_PASSWORD" Receipts \
+	mail.example.org bob@example.org "$BOB_PASSWORD" "sim receipt $STAMP" "sim hello $STAMP"
+pass "a message from outside filed in Receipts at delivery, never in the inbox, no new mail event for the inbox; an unfiltered one raised one"
+
+log "Forwarding to the outside"
+client send mail.example.org bob@example.org "$BOB_PASSWORD" alice@example.com "sim forward $STAMP"
+client expect mail.example.org bob@example.org "$BOB_PASSWORD" "sim forward $STAMP" example.org
+pass "a forwarded message reached the outside mailbox with its DKIM signature still valid"
+
+log "The auto-reply"
+client set-auto-reply "$ALICE_TOKEN" "{\"on\": true, \"subject\": \"Away $STAMP\", \"body\": \"Back on Monday.\", \"days\": 7}"
+client send mail.example.org bob@example.org "$BOB_PASSWORD" alice@example.com "sim question $STAMP"
+client expect mail.example.org bob@example.org "$BOB_PASSWORD" "Away $STAMP" example.com
+client send mail.example.org bob@example.org "$BOB_PASSWORD" alice@example.com "sim question again $STAMP"
+client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "sim question again $STAMP"
+client count mail.example.org bob@example.org "$BOB_PASSWORD" "Away $STAMP" 1 20
+client set-auto-reply "$ALICE_TOKEN" "{\"on\": false, \"subject\": \"Away $STAMP\", \"body\": \"Back on Monday.\", \"days\": 7}"
+pass "the auto-reply reached the outside mailbox once for two messages, signed for example.com"
+
 # --- 7. Upgrade -----------------------------------------------------------------------------------
 
 # Every file the install generated, the database excepted: mox's domains.conf changed when alice and
@@ -352,8 +397,10 @@ client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "$IN_SUBJECT"
 client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
 pass "after the upgrade: administrator still administrator, alice and her mail still there"
 
-log "Running the unattended install again with one more admin host"
+log "Running the unattended install again with one more admin host, now with Imapio's mox"
 install outside 2 192.0.2.10 --admin-host console.example.org
+sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
+	die "the upgrade to a mox with ManageSieve did not turn it on"
 sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/imapio.yaml ||
 	die "the new admin host is not in imapio.yaml"
 grep -q '^Password: *unchanged' "$WORK/outside-2.log" || die "adding an admin host changed the password"
@@ -365,6 +412,8 @@ client title https://console.example.org/ "Imapio administration"
 client title https://admin.example.org/ "Imapio administration"
 client_at console.example.org login bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "an admin host added on a re-run gets its record, certificate and the admin app; the others stay"
+client_at mail.example.org filters-available "$(client_at mail.example.org login bob@example.org "$BOB_PASSWORD")"
+pass "the re-run with Imapio's mox turned ManageSieve on, and the webmail offers filters and auto-reply"
 
 # --- The admin secret never shows -----------------------------------------------------------------
 
