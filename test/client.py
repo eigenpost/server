@@ -1,7 +1,9 @@
 """The simulated internet's mail client and browser: the webmail's API, submission and IMAP.
 
 Standard library only, so the pinned Python image is all it needs. Every connection verifies TLS
-against the test CA in $CA_FILE, as a real client would against the public ones.
+against the test CA in $CA_FILE, as a real client would against the public ones. $WEBMAIL_BASE, such as
+http://127.0.0.1:8090, sends the API calls there instead of to https://$WEBMAIL_HOST, for a webmail that
+has no HTTPS of its own.
 
     client.py fetch URL [--cafile FILE]                 print a page once it answers
     client.py wait-https URL...                         wait until each URL answers with a valid certificate
@@ -13,6 +15,12 @@ against the test CA in $CA_FILE, as a real client would against the public ones.
                                                         X-Forwarded-For
     client.py redirect URL LOCATION                     require a permanent redirect to LOCATION
     client.py add-mailbox TOKEN ADDRESS PASSWORD        add a mailbox through the admin API
+    client.py add-account TOKEN ADDRESS PASSWORD        add a further mailbox to the signed-in person
+    client.py account-opens TOKEN ADDRESS               require the person's mailbox ADDRESS to list its
+                                                        folders with its stored password, which stays ok
+    client.py brand EMAIL PASSWORD NAME                 sign in and require the session's brand to be NAME,
+                                                        with its logo served
+    client.py setup-done                                require setup to be over
     client.py mailboxes TOKEN DOMAIN                    print the domain's mailboxes
     client.py setup-refused                             require setup to be open and refuse without the code
     client.py setup CODE ADDRESS PASSWORD               give the code, choose the bundled server and create
@@ -88,7 +96,7 @@ def opener():
 
 def api(method, path, token=None, body=None):
     """Calls the webmail's API at https://$WEBMAIL_HOST and returns (status, decoded JSON or None)."""
-    url = f"https://{os.environ['WEBMAIL_HOST']}{path}"
+    url = (os.environ.get("WEBMAIL_BASE") or f"https://{os.environ['WEBMAIL_HOST']}") + path
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Content-Type", "application/json")
@@ -238,6 +246,62 @@ def cmd_mailboxes(args):
         fail(f"list mailboxes {domain}: {status} {body}")
     for mailbox in body:
         print(mailbox["address"])
+
+
+def cmd_add_account(args):
+    token, address, password = args
+    status, body = api("POST", "/api/v1/accounts", token, {"email": address, "password": password})
+    if status != 201:
+        fail(f"add account {address}: {status} {body}")
+    print(f"account added: {address}")
+
+
+def account_of(token, address):
+    accounts = require("GET accounts", api("GET", "/api/v1/accounts", token), 200)["accounts"]
+    for account in accounts:
+        if address in (account.get("imapUsername"), account.get("address")):
+            return account
+    fail(f"no account {address} among {[a.get('imapUsername') for a in accounts]}")
+
+
+def cmd_account_opens(args):
+    token, address = args
+    account = account_of(token, address)
+    folders = require(f"GET {address}'s folders", api("GET", f"/api/v1/accounts/{account['id']}/folders", token), 200)
+    if "INBOX" not in json.dumps(folders):
+        fail(f"{address}'s folders have no INBOX: {folders}")
+    status = account_of(token, address).get("credentialStatus")
+    if status != "ok":
+        fail(f"{address}'s credentialStatus: {status}")
+    print(f"{address}: folders listed with its stored password; credentialStatus ok")
+
+
+def cmd_brand(args):
+    email, password, name = args
+    status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
+    if status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
+        fail(f"login {email}: {status} {body}")
+    # The session, as the app reads it at start, from the cookie the sign-in set.
+    session = require("GET session", api("GET", "/api/v1/auth/session"), 200)
+    brand = session.get("brand") or {}
+    if brand.get("name") != name:
+        fail(f"brand for {email}: {brand}, want name {name!r}")
+    logo = brand.get("logoUrl")
+    if not logo:
+        fail(f"brand {name!r} has no logo")
+    url = (os.environ.get("WEBMAIL_BASE") or f"https://{os.environ['WEBMAIL_HOST']}") + logo
+    with opener().open(url, timeout=30) as response:
+        kind = response.headers.get("Content-Type", "")
+        if response.status != 200 or "svg" not in kind:
+            fail(f"logo {logo}: {response.status} {kind}")
+    print(f"{email}: brand {name!r}, logo served ({kind})")
+
+
+def cmd_setup_done(args):
+    state = setup_state()
+    if state.get("needed") is not False:
+        fail(f"setup is still to do: {state}")
+    print(f"setup: not needed ({state.get('step')})")
 
 
 def require(what, got, status, error=None):
@@ -563,6 +627,10 @@ COMMANDS = {
     "redirect": cmd_redirect,
     "add-mailbox": cmd_add_mailbox,
     "mailboxes": cmd_mailboxes,
+    "add-account": cmd_add_account,
+    "account-opens": cmd_account_opens,
+    "brand": cmd_brand,
+    "setup-done": cmd_setup_done,
     "setup-refused": cmd_setup_refused,
     "setup": cmd_setup,
     "setup-step": cmd_setup_step,

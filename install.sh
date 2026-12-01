@@ -22,6 +22,11 @@
 # generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a re-run is
 # added to the ones already there.
 #
+# A server that already runs Imapio's webmail on its own (its compose folder with .env.prod, keys/ and
+# config/) moves into a new install with everything it holds: people, sessions, settings, stored
+# passwords, keys and brands. Stop that webmail first, keeping its database running:
+#   sh install.sh --domain example.com --webmail-from /opt/webmail [--webmail-dump webmail.dump]
+#
 # For tests, these environment variables replace the real internet:
 #   IMAPIO_ACME_DIRECTORY   the certificate authority's ACME directory (default Let's Encrypt)
 #   IMAPIO_EXTRA_CA         a PEM file of extra certificate authorities mox trusts
@@ -56,6 +61,9 @@ DIR=/opt/imapio
 IPS=
 PUBLIC_IP=
 ASSUME_YES=
+# The webmail moved in, and a dump of its database to load instead of dumping it here.
+MOVE_FROM=
+MOVE_DUMP=
 
 T=$(printf '\t')
 
@@ -72,6 +80,7 @@ Usage: install.sh [--domain example.com] [--mail-host mail.example.com] [--dir /
                   [--ip ADDRESS[,ADDRESS]] [--public-ip ADDRESS] [--yes]
                   [--admin alice@example.com] [--admin-host admin.example.com]...
                   [--forward host=http://127.0.0.1:PORT]... [--redirect host=https://other.example/]...
+                  [--webmail-from /opt/webmail [--webmail-dump FILE]]
 
   --domain      the first mail domain
   --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
@@ -100,6 +109,14 @@ certificate through mox and its DNS record printed at the end):
 
 Sites are kept in sites.conf in the install folder. A re-run keeps them, adds the ones it is given,
 and changes a host given again. The mail host and the admin app's hosts can't be sites.
+
+Moving a webmail already on this server into a new install (not with --admin):
+
+  --webmail-from  the folder Imapio's webmail runs from: its .env.prod (or .env), keys/keyset.json and
+                  config/. Its database is dumped from its running Postgres container; stop the rest of
+                  it first. The folder is only read
+  --webmail-dump  a dump of that database (pg_dump --format=custom) to load instead, when its Postgres
+                  is stopped
 EOF
 }
 
@@ -122,6 +139,8 @@ while [ $# -gt 0 ]; do
 		shift 2
 		;;
 	--dir) DIR=${2:-}; shift 2 ;;
+	--webmail-from) MOVE_FROM=${2:-}; shift 2 ;;
+	--webmail-dump) MOVE_DUMP=${2:-}; shift 2 ;;
 	--ip) IPS=$(printf '%s' "${2:-}" | tr ',' ' '); shift 2 ;;
 	--public-ip) PUBLIC_IP=${2:-}; shift 2 ;;
 	--yes | -y) ASSUME_YES=1; shift ;;
@@ -161,6 +180,101 @@ env_value() {
 # The administrator is named only by --admin, on a new install; a re-run reads the one named then.
 if [ -n "$ADMIN" ] && [ -f "$DIR/.env" ] && [ -z "$(env_value IMAPIO_BOOTSTRAP_ADMIN_EMAIL)" ]; then
 	die "--admin names the administrator of a new install; add administrators in the admin app"
+fi
+
+# --- A webmail moved in ---------------------------------------------------------------------------
+
+# The webmail's own compose folder, as docs/hosting in the webmail repository sets it up: .env.prod (or
+# .env) with the database's name and user and the master key, keys/keyset.json, config/imapio.yaml and
+# its brand files, and a Postgres container started from that folder. It is only read.
+OLD_ENV=
+OLD_CONFIG=
+OLD_DB_CONTAINER=
+# A value from the old webmail's environment file, without quotes around it.
+old_env() {
+	sed -n "s/^$1=//p" "$OLD_ENV" | tail -n 1 | sed "s/^\"\(.*\)\"\$/\1/; s/^'\(.*\)'\$/\1/"
+}
+# The running container of service $1 that compose started from the old webmail's folder.
+old_container() {
+	"$ENGINE" ps -q --filter "label=com.docker.compose.project.working_dir=$MOVE_FROM" \
+		--filter "label=com.docker.compose.service=$1"
+}
+# The admin app's hosts in operator file $1's admin block, one per line, in flow ([a, b]) or block (- a)
+# form.
+old_admin_hosts() {
+	awk '
+		/^[^ \t#-]/ { admin = ($0 ~ /^admin[ \t]*:[ \t]*(#.*)?$/); list = 0; next }
+		!admin { next }
+		/^[ \t]+hosts[ \t]*:/ {
+			v = $0
+			sub(/^[ \t]+hosts[ \t]*:[ \t]*/, "", v)
+			if (v ~ /^\[/) {
+				sub(/^\[/, "", v)
+				sub(/\].*$/, "", v)
+				n = split(v, a, ",")
+				for (i = 1; i <= n; i++) {
+					gsub(/[ \t"\047]/, "", a[i])
+					if (a[i] != "") print a[i]
+				}
+			} else list = 1
+			next
+		}
+		list && /^[ \t]+-/ {
+			v = $0
+			sub(/^[ \t]+-[ \t]*/, "", v)
+			sub(/[ \t]+#.*$/, "", v)
+			gsub(/[ \t"\047]/, "", v)
+			if (v != "") print v
+			next
+		}
+		list && /^[ \t]+[A-Za-z]/ { list = 0 }
+	' "$1"
+}
+if [ -n "$MOVE_DUMP" ] && [ -z "$MOVE_FROM" ]; then
+	die "--webmail-dump goes with --webmail-from, which names the webmail's folder (its keys and settings)"
+fi
+if [ -n "$MOVE_FROM" ]; then
+	[ -d "$MOVE_FROM" ] || die "--webmail-from: no folder $MOVE_FROM"
+	MOVE_FROM=$(cd "$MOVE_FROM" && pwd)
+	[ -z "$ADMIN" ] || die "--admin and --webmail-from don't go together: the moved webmail brings its administrators"
+	[ "$MOVE_FROM" != "$(cd "$DIR" 2>/dev/null && pwd)" ] || die "the install needs a folder of its own, not $MOVE_FROM; pass --dir"
+	# Moving in fills a new install's database; one with data of its own would lose it.
+	if [ -f "$DIR/.env" ] || [ -e "$DIR/keys/keyset.json" ] || [ -n "$(ls -A "$DIR/postgres" 2>/dev/null)" ]; then
+		die "$DIR already holds an install; --webmail-from moves a webmail into a new one only"
+	fi
+	for f in .env.prod .env; do
+		if [ -f "$MOVE_FROM/$f" ]; then
+			OLD_ENV=$MOVE_FROM/$f
+			break
+		fi
+	done
+	[ -n "$OLD_ENV" ] || die "--webmail-from: no .env.prod or .env in $MOVE_FROM"
+	[ -s "$MOVE_FROM/keys/keyset.json" ] ||
+		die "--webmail-from: no keys/keyset.json in $MOVE_FROM; without it the stored passwords can't be opened"
+	[ -f "$MOVE_FROM/config/imapio.yaml" ] && OLD_CONFIG=$MOVE_FROM/config/imapio.yaml
+	OLD_DB_USER=$(old_env POSTGRES_USER)
+	OLD_DB_USER=${OLD_DB_USER:-postgres}
+	OLD_DB_NAME=$(old_env POSTGRES_DB)
+	OLD_DB_NAME=${OLD_DB_NAME:-$OLD_DB_USER}
+	case $OLD_DB_USER$OLD_DB_NAME in
+	*[!A-Za-z0-9_-]*) die "--webmail-from: POSTGRES_USER and POSTGRES_DB in $OLD_ENV must be plain names" ;;
+	esac
+	# A webmail still running holds the ports the install needs, and could write while it is dumped.
+	for service in backend caddy; do
+		[ -z "$(old_container "$service")" ] ||
+			die "the webmail in $MOVE_FROM is still running; stop it, keeping its database: $ENGINE compose stop backend caddy (from that folder, with its -f and --env-file)"
+	done
+	if [ -n "$MOVE_DUMP" ]; then
+		[ -s "$MOVE_DUMP" ] || die "--webmail-dump: no dump at $MOVE_DUMP"
+	else
+		OLD_DB_CONTAINER=$(old_container postgres | head -n 1)
+		[ -n "$OLD_DB_CONTAINER" ] ||
+			die "the webmail's database in $MOVE_FROM is not running; start it alone ($ENGINE compose up -d postgres, from that folder), or pass --webmail-dump with a dump of it"
+	fi
+	# The old operator file's admin hosts stay the admin app's, as if given with --admin-host.
+	if [ -n "$OLD_CONFIG" ]; then
+		ADMIN_HOSTS="$ADMIN_HOSTS $(old_admin_hosts "$OLD_CONFIG" | tr '\n' ' ')"
+	fi
 fi
 [ -n "$DOMAIN" ] || DOMAIN=$(env_value IMAPIO_DOMAIN)
 [ -n "$MAIL_HOST" ] || MAIL_HOST=$(env_value IMAPIO_MAIL_HOST)
@@ -363,8 +477,14 @@ is_private() {
 
 say "Domain:         $DOMAIN"
 say "Mail host:      $MAIL_HOST"
-say "Administrator:  ${ADMIN:-set up in the browser}"
-say "Admin app:      ${ADMIN_HOSTS:-set up in the browser}"
+if [ -n "$MOVE_FROM" ]; then
+	say "Moving in:      the webmail in $MOVE_FROM${MOVE_DUMP:+, its database from $MOVE_DUMP}"
+	say "Administrator:  the moved webmail's"
+	say "Admin app:      ${ADMIN_HOSTS:-from the moved webmail, or admin.$DOMAIN}"
+else
+	say "Administrator:  ${ADMIN:-set up in the browser}"
+	say "Admin app:      ${ADMIN_HOSTS:-set up in the browser}"
+fi
 say "Sites:          ${SITE_HOSTS:-none}"
 say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
 say "Folder:         $DIR"
@@ -413,6 +533,17 @@ if [ -f "$DIR/.env" ]; then
 else
 	db_password=$(rand_hex 24)
 	master_key=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n')
+	# A moved webmail keeps its master key: the access tokens it signed stay good, and its keyset's
+	# first key came from it.
+	if [ -n "$MOVE_FROM" ]; then
+		old_key=$(old_env IMAPIO_MASTER_KEY)
+		case $old_key in
+		"") say "No IMAPIO_MASTER_KEY in $OLD_ENV; a new one signs access tokens, so browsers fetch new ones" ;;
+		*[!A-Za-z0-9+/=]*) die "IMAPIO_MASTER_KEY in $OLD_ENV is not base64" ;;
+		*) master_key=$old_key ;;
+		esac
+		unset old_key
+	fi
 	cat >"$DIR/.env" <<EOF
 # Written once by install.sh. Back it up with the rest of this folder; the master key and keys/ are
 # needed to read the stored passwords. Re-running install.sh changes only the image lines.
@@ -434,6 +565,9 @@ EOF
 	if [ -n "$ADMIN" ]; then
 		printf '\n# The first administrator, named by --admin; the browser setup is skipped.\nIMAPIO_BOOTSTRAP_ADMIN_EMAIL=%s\n' "$ADMIN" >>"$DIR/.env"
 	fi
+	if [ -n "$MOVE_FROM" ]; then
+		printf '\n# The webmail in %s moved in on %s.\n' "$MOVE_FROM" "$(date -u +%Y-%m-%d)" >>"$DIR/.env"
+	fi
 	say "$DIR/.env written"
 fi
 
@@ -445,6 +579,114 @@ for image in "$(env_value MOX_IMAGE)" "$(env_value WEBMAIL_IMAGE)" "$(env_value 
 		"$ENGINE" pull "$image"
 	fi
 done
+
+# --- The webmail moved in -------------------------------------------------------------------------
+
+# The admin app's hosts the moved webmail's admin app set (in its database), which mox must serve too.
+MOVED_ADMIN_HOSTS=
+MOVED_PEOPLE=
+MOVED_ADMINS=
+if [ -n "$MOVE_FROM" ]; then
+	step "Moving the webmail in"
+	DUMP=$DIR/.webmail.dump
+	# Nothing of a failed move is kept, so running the install again starts it afresh. The old
+	# webmail's folder and database were only read.
+	move_failed() {
+		say "install: $1" >&2
+		compose down >/dev/null 2>&1 || say "could not stop the install's database; run: $ENGINE compose -f $DIR/compose.yaml down"
+		rm -rf "$DIR/postgres" "$DIR/.env" "$DIR/keys/keyset.json" "$DUMP"
+		die "nothing was moved; the webmail in $MOVE_FROM is as it was"
+	}
+	if [ -n "$MOVE_DUMP" ]; then
+		cp "$MOVE_DUMP" "$DUMP"
+		say "Database: the dump $MOVE_DUMP"
+	else
+		"$ENGINE" exec "$OLD_DB_CONTAINER" pg_dump -U "$OLD_DB_USER" -d "$OLD_DB_NAME" --format=custom >"$DUMP" ||
+			move_failed "could not dump the database $OLD_DB_NAME from the webmail's Postgres"
+		say "Database: $OLD_DB_NAME dumped from the webmail's Postgres"
+	fi
+
+	compose up -d postgres >/dev/null 2>&1 || move_failed "the install's database did not start"
+	tries=0
+	until compose exec -T postgres pg_isready -h 127.0.0.1 -U imapio -d imapio >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || move_failed "the install's database did not start"
+		sleep 2
+	done
+	# One transaction: a dump that doesn't load leaves nothing behind. Objects come to the install's own
+	# database user, whatever the webmail's was called.
+	if [ "$(head -c 5 "$DUMP")" = PGDMP ]; then
+		compose exec -T postgres pg_restore -U imapio -d imapio --no-owner --no-acl --exit-on-error \
+			--single-transaction <"$DUMP" || move_failed "the dump did not load"
+	else
+		compose exec -T postgres psql -q -U imapio -d imapio -v ON_ERROR_STOP=1 --single-transaction \
+			<"$DUMP" >/dev/null || move_failed "the dump did not load; a plain SQL dump needs pg_dump --no-owner --no-acl"
+	fi
+	rm "$DUMP"
+	# The webmail's own migrate brings the database to the version the install runs, now rather than at
+	# the start below, so what follows reads it as that version does.
+	compose run --rm -T migrate >/dev/null ||
+		move_failed "the install's webmail could not bring the database to its version (an older webmail can't take a newer one's database)"
+	say "Database: loaded and brought to the install's version"
+
+	sql() { compose exec -T postgres psql -q -t -A -U imapio -d imapio "$@"; }
+	# The old webmail named its administrator in its environment; that person is one here outright.
+	old_admin=$(old_env IMAPIO_BOOTSTRAP_ADMIN_EMAIL | tr '[:upper:]' '[:lower:]')
+	if [ -n "$old_admin" ]; then
+		printf "UPDATE users SET is_administrator = true WHERE sign_in_address = :'address';\n" |
+			sql -v address="$old_admin" >/dev/null || move_failed "could not make $old_admin an administrator"
+	fi
+	MOVED_PEOPLE=$(echo 'SELECT count(*) FROM users;' | sql)
+	MOVED_ADMINS=$(echo 'SELECT count(*) FROM users WHERE is_administrator;' | sql)
+	moved_mailboxes=$(echo 'SELECT count(*) FROM mail_accounts;' | sql)
+	say "Database: $MOVED_PEOPLE people, $moved_mailboxes mailboxes, $MOVED_ADMINS administrators"
+	settings=$(echo 'SELECT string_agg(key, $$ $$ ORDER BY key) FROM operator_settings;' | sql)
+	if [ -n "$settings" ]; then
+		say "Settings made in the old admin app kept, and they win over imapio.yaml: $settings"
+		case " $settings " in
+		*" mailServers "*) say "  Check its mail servers in the admin app: one for $DOMAIN would send its people elsewhere than this mox" ;;
+		esac
+	fi
+	for host in $(echo "SELECT h FROM operator_settings, jsonb_array_elements_text(value->'hosts') h WHERE key = 'adminHosts';" | sql); do
+		host=$(lower "$host")
+		valid_name "$host" || continue
+		case " $SITE_HOSTS " in
+		*" $host "*) move_failed "the old admin app's host $host is also given as a site" ;;
+		esac
+		MOVED_ADMIN_HOSTS="$MOVED_ADMIN_HOSTS $host"
+	done
+	# Setup is done on a webmail with people, so the admin app needs an address of its own.
+	if [ -z "$ADMIN_HOSTS$MOVED_ADMIN_HOSTS" ]; then
+		case " $SITE_HOSTS " in
+		*" admin.$DOMAIN "*) say "No admin app host: admin.$DOMAIN is a site. Run the install again with --admin-host" ;;
+		*)
+			ADMIN_HOSTS=admin.$DOMAIN
+			sed -i "s|^IMAPIO_ADMIN_HOSTS=.*|IMAPIO_ADMIN_HOSTS=$ADMIN_HOSTS|" "$DIR/.env"
+			;;
+		esac
+	fi
+
+	cp "$MOVE_FROM/keys/keyset.json" "$DIR/keys/keyset.json"
+	chown 65532:65532 "$DIR/keys/keyset.json"
+	chmod 600 "$DIR/keys/keyset.json"
+	say "Keys: keyset.json copied"
+	# The operator file's other files, brand images and secret files among them, keep their paths beside
+	# imapio.yaml, which is merged below. Files the install writes itself stay the install's.
+	for f in "$MOVE_FROM"/config/* "$MOVE_FROM"/config/.[!.]*; do
+		[ -e "$f" ] || continue
+		name=$(basename "$f")
+		case $name in
+		imapio.yaml | mox-admin-password | extra-ca.pem) continue ;;
+		esac
+		if [ -e "$DIR/config/$name" ]; then
+			say "Config: $name left out; the install has one"
+			continue
+		fi
+		cp -R "$f" "$DIR/config/$name"
+		chown -R 65532:65532 "$DIR/config/$name"
+		say "Config: $name copied"
+	done
+fi
 
 # --- Checks: reported, never fatal ----------------------------------------------------------------
 
@@ -696,7 +938,7 @@ else
 fi
 # Admin hosts get their handlers here, on the first run as on later ones that add a host. A new one
 # goes first in the list; mox reloads domains.conf when it changes.
-for host in $ADMIN_HOSTS; do
+for host in $ADMIN_HOSTS $MOVED_ADMIN_HOSTS; do
 	grep -qF "LogName: imapio-admin-$host" "$MOXCONF/domains.conf" && continue
 	grep -q '^WebHandlers:$' "$MOXCONF/domains.conf" || say "WebHandlers:" >>"$MOXCONF/domains.conf"
 	web_handler "$host" "imapio-admin-$host" >"$MOXCONF/handler.tmp"
@@ -806,6 +1048,246 @@ chmod 400 "$DIR/config/mox-admin-password"
 # --- The webmail ----------------------------------------------------------------------------------
 
 step "Webmail"
+# The operator file's settings for this install's own mail server and web; with $1 signin, who may sign
+# in too.
+install_yaml() {
+	cat <<EOF
+# Written once by install.sh. Every key: docs/hosting/configuration.md in the webmail repository.
+# Edits apply when the webmail restarts.
+
+EOF
+	if [ "${1:-}" = signin ]; then
+		cat <<EOF
+# Who may sign in. Add each domain you create in the dashboard.
+signin:
+  allow: ["$DOMAIN"]
+
+EOF
+	fi
+	cat <<EOF
+# The address people open, for the links Imapio mails.
+webmail: "https://$MAIL_HOST"
+
+# mox, on this machine's loopback interface. The webmail container maps the mail host's name to
+# 127.0.0.1, since mox answers its admin interface only to its own name, localhost or an address.
+bundled:
+  imap:  {host: "$MAIL_HOST", port: 143, tls: "none"}
+  smtp:  {host: "$MAIL_HOST", port: 587, tls: "none"}
+  admin: "http://$MAIL_HOST:1080/admin/"
+  adminPasswordFile: mox-admin-password
+
+# mox forwards the web requests from loopback and passes the client's address along.
+trustProxy: ["127.0.0.1/32"]
+EOF
+	if [ -n "$ADMIN_HOSTS" ]; then
+		cat <<EOF
+
+# The admin app's addresses: the dashboard, for administrators only. Any host names, on any domain.
+# Once they are changed in the admin app, its list wins.
+admin:
+  hosts: [$hosts_yaml]
+EOF
+	fi
+}
+# The webmail's own `config` command on the operator file: it checks the file as the webmail reads it.
+webmail_config() {
+	"$ENGINE" run --rm --user 0 -v "$DIR/config:/etc/imapio" "$(env_value WEBMAIL_IMAGE)" \
+		config --file /etc/imapio/imapio.yaml "$@"
+}
+
+# The moved webmail's operator file $1, as this install takes it: the blocks it keeps, on stdout, and a
+# line per block carried or left out, and why, in file $2. Domain $DOMAIN is this install's mail
+# server's: a servers entry naming it would send its people elsewhere, so a first entry sends them to
+# mox, with the old entry's brand.
+carry_config() {
+	sieve_ep=
+	[ -z "$SIEVE" ] || sieve_ep="{host: \"$MAIL_HOST\", port: 4190, tls: \"none\"}"
+	awk -v domain="$DOMAIN" -v report="$2" \
+		-v imap="{host: \"$MAIL_HOST\", port: 143, tls: \"none\"}" \
+		-v smtp="{host: \"$MAIL_HOST\", port: 587, tls: \"none\"}" -v sieve="$sieve_ep" '
+		function note(s) { print s > report }
+		function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+		function unquote(s) {
+			s = trim(s)
+			if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+			return tolower(s)
+		}
+		function spaces(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
+		function indent(s) { match(s, /^ */); return RLENGTH }
+		function blank(s) { return s ~ /^[ \t]*(#.*)?$/ }
+		# Whether domain pattern p (a domain, * for any run of characters) matches domain d.
+		function matches(p, d,   r, i, c) {
+			if (p !~ /^[a-z0-9.*-]+$/) return 0
+			r = ""
+			for (i = 1; i <= length(p); i++) {
+				c = substr(p, i, 1)
+				if (c == ".") r = r "[.]"
+				else if (c == "*") r = r ".*"
+				else r = r c
+			}
+			return d ~ ("^" r "$")
+		}
+		# Line i of the servers entry starting at line first, with its "- " turned into spaces, so the
+		# entry is a mapping at indentation key.
+		function entry_line(i, first, key) {
+			if (i == first) return spaces(key) substr(L[i], key + 1)
+			return L[i]
+		}
+		# The domains of the entry on lines first..last, keys at indentation key, space-separated; ""
+		# when they can not be read.
+		function entry_domains(first, last, key,   i, t, v, n, a, j, out, list) {
+			out = ""
+			for (i = first; i <= last; i++) {
+				t = entry_line(i, first, key)
+				if (indent(t) != key || t !~ /^ *domains[ \t]*:/) continue
+				v = t
+				sub(/^ *domains[ \t]*:[ \t]*/, "", v)
+				if (v ~ /^\[/) {
+					if (v !~ /\]/) return ""
+					sub(/^\[/, "", v)
+					sub(/\].*$/, "", v)
+					n = split(v, a, ",")
+					for (j = 1; j <= n; j++) if (unquote(a[j]) != "") out = out " " unquote(a[j])
+					return trim(out)
+				}
+				if (!blank(v)) return ""
+				for (j = i + 1; j <= last && (blank(L[j]) || indent(L[j]) > key); j++) {
+					if (blank(L[j])) continue
+					if (L[j] !~ /^ *- /) return ""
+					v = L[j]
+					sub(/^ *- */, "", v)
+					sub(/[ \t]+#.*$/, "", v)
+					out = out " " unquote(v)
+				}
+				return trim(out)
+			}
+			return ""
+		}
+		# The brand block of the entry on lines first..last, keys at indentation key; "" for none.
+		function entry_brand(first, last, key,   i, j, t, out) {
+			for (i = first; i <= last; i++) {
+				t = entry_line(i, first, key)
+				if (indent(t) != key || t !~ /^ *brand[ \t]*:/) continue
+				out = t "\n"
+				for (j = i + 1; j <= last && (blank(L[j]) || indent(L[j]) > key); j++) out = out L[j] "\n"
+				return out
+			}
+			return ""
+		}
+		{ L[++N] = $0 }
+		END {
+			# The top-level keys. Comments and blank lines at the margin after a block belong to the
+			# next one.
+			nb = 0
+			for (i = 1; i <= N; i++) {
+				if (L[i] ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:/) {
+					nb++
+					start[nb] = i
+					k = L[i]
+					sub(/[ \t]*:.*/, "", k)
+					name[nb] = k
+				}
+			}
+			for (b = 1; b <= nb; b++) {
+				e = (b < nb ? start[b + 1] - 1 : N)
+				while (e > start[b] && (L[e] ~ /^#/ || L[e] ~ /^[ \t]*$/ || L[e] == "---")) e--
+				end[b] = e
+				from[b] = (b == 1 ? 1 : end[b - 1] + 1)
+			}
+			signin = 0
+			for (b = 1; b <= nb; b++) {
+				k = name[b]
+				if (k == "signin" || k == "addAccount" || k == "assistants" || k == "providers" || k == "default" || k == "limits" || k == "push") {
+					if (k == "signin") signin = 1
+					printf "\n"
+					for (i = from[b]; i <= end[b]; i++) if (L[i] != "---") print L[i]
+					note("carried: " k)
+				} else if (k == "servers") {
+					servers(b)
+				} else if (k == "webmail") {
+					note("left out: webmail; this install answers at its mail host")
+				} else if (k == "trustProxy") {
+					note("left out: trustProxy; mox forwards from 127.0.0.1, which this install trusts")
+				} else if (k == "bundled") {
+					note("left out: bundled; this install has its own mail server")
+				} else if (k == "admin") {
+					note("carried: admin hosts, as the admin app'"'"'s hosts here")
+				} else if (k == "systemMail") {
+					note("left out: systemMail; its password is not carried: set the system mailbox in the admin app, under Settings")
+				} else {
+					note("left out: " k "; not known to this install")
+				}
+			}
+			if (!signin) note("carried: no signin list, so sign-in stays open to any address, as it was")
+		}
+		function servers(b,   v, i, n, dash, key, first, last, doms, a, m, j, hit, only, shadowed, out, brand, have) {
+			v = L[start[b]]
+			sub(/^servers[ \t]*:[ \t]*/, "", v)
+			sub(/[ \t]*#.*$/, "", v)
+			if (v == "[]") return
+			if (v != "") {
+				note("left out: servers; written on one line, so its entries are not read: add them by hand")
+				return
+			}
+			# Each entry starts with a dash at the first entry'"'"'s indentation.
+			n = 0
+			dash = -1
+			for (i = start[b] + 1; i <= end[b]; i++) {
+				if (L[i] !~ /^ *-( |$)/) continue
+				if (dash < 0) dash = indent(L[i])
+				if (indent(L[i]) == dash) first_of[++n] = i
+			}
+			out = ""
+			brand = ""
+			have = 0
+			shadowed = 0
+			for (j = 1; j <= n; j++) {
+				first = first_of[j]
+				last = (j < n ? first_of[j + 1] - 1 : end[b])
+				match(L[first], /^ *- */)
+				key = RLENGTH
+				doms = entry_domains(first, last, key)
+				if (doms == "") {
+					note("left out: a servers entry whose domains can not be read; add it by hand")
+					continue
+				}
+				m = split(doms, a, " ")
+				hit = 0
+				only = 1
+				for (i = 1; i <= m; i++) {
+					if (matches(a[i], domain)) hit = 1
+					if (a[i] != domain) only = 0
+				}
+				if (hit && !have) {
+					have = 1
+					brand = entry_brand(first, last, key)
+					entry_key = key
+				}
+				if (hit && only) {
+					note("left out: the servers entry for " domain "; this install'"'"'s mail server serves it now" (brand != "" ? ", with that entry'"'"'s brand" : ""))
+					continue
+				}
+				for (i = first; i <= last; i++) out = out L[i] "\n"
+				if (hit) {
+					shadowed = 1
+					note("carried: the servers entry for " doms "; " domain " goes to this install'"'"'s mail server before it")
+				} else note("carried: the servers entry for " doms)
+			}
+			if (out == "" && brand == "") return
+			printf "\nservers:\n"
+			if (brand != "" || shadowed) {
+				key = entry_key
+				print spaces(dash) "-" spaces(key - dash - 1) "domains: [\"" domain "\"]"
+				print spaces(key) "imap: " imap
+				print spaces(key) "smtp: " smtp
+				if (sieve != "") print spaces(key) "sieve: " sieve
+				printf "%s", brand
+			}
+			printf "%s", out
+		}
+	' "$1"
+}
+
 # The webmail reaches mox's ManageSieve as it reaches IMAP and submission: plain, on loopback.
 SIEVE_YAML="  sieve: {host: \"$MAIL_HOST\", port: 4190, tls: \"none\"}"
 hosts_yaml=$(for host in $ADMIN_HOSTS; do printf '"%s", ' "$host"; done | sed 's/, $//')
@@ -826,36 +1308,38 @@ if [ -f "$DIR/config/imapio.yaml" ]; then
 		say "imapio.yaml: admin hosts now $ADMIN_HOSTS"
 	fi
 else
-	cat >"$DIR/config/imapio.yaml" <<EOF
-# Written once by install.sh. Every key: docs/hosting/configuration.md in the webmail repository.
-# Edits apply when the webmail restarts.
-
-# Who may sign in. Add each domain you create in the dashboard.
-signin:
-  allow: ["$DOMAIN"]
-
-# The address people open, for the links Imapio mails.
-webmail: "https://$MAIL_HOST"
-
-# mox, on this machine's loopback interface. The webmail container maps the mail host's name to
-# 127.0.0.1, since mox answers its admin interface only to its own name, localhost or an address.
-bundled:
-  imap:  {host: "$MAIL_HOST", port: 143, tls: "none"}
-  smtp:  {host: "$MAIL_HOST", port: 587, tls: "none"}
-  admin: "http://$MAIL_HOST:1080/admin/"
-  adminPasswordFile: mox-admin-password
-
-# mox forwards the web requests from loopback and passes the client's address along.
-trustProxy: ["127.0.0.1/32"]
-EOF
-	if [ -n "$ADMIN_HOSTS" ]; then
-		cat >>"$DIR/config/imapio.yaml" <<EOF
-
-# The admin app's addresses: the dashboard, for administrators only. Any host names, on any domain.
-# Once they are changed in the admin app, its list wins.
-admin:
-  hosts: [$hosts_yaml]
-EOF
+	if [ -n "$MOVE_FROM" ]; then
+		# The moved webmail's operator file, merged into the install's own, then checked by the webmail
+		# itself. One it does not take falls back to the install's own file.
+		report=$DIR/config/.carried
+		{
+			install_yaml
+			[ -z "$OLD_CONFIG" ] || carry_config "$OLD_CONFIG" "$report"
+		} >"$DIR/config/imapio.yaml"
+		[ -n "$OLD_CONFIG" ] || say "carried: no imapio.yaml, so sign-in stays open to any address, as it was" >"$report"
+		chown 65532:65532 "$DIR/config/imapio.yaml"
+		chmod 400 "$DIR/config/imapio.yaml"
+		if checked=$(webmail_config show 2>&1); then
+			say "imapio.yaml: the moved webmail's operator file merged in:"
+			sed 's/^/  /' "$report"
+			if ! printf '%s\n' "$checked" | sed -n '/^signin:/{n;p;}' | grep -q '(empty'; then
+				# This install's people sign in too, beside those the old list lets in.
+				added=$(webmail_config domain-add "$DOMAIN" 2>&1) || {
+					printf '%s\n' "$added" >&2
+					die "could not add $DOMAIN to who may sign in, in $DIR/config/imapio.yaml; add it to signin.allow by hand"
+				}
+				say "  $DOMAIN added to who may sign in"
+			fi
+		else
+			say "imapio.yaml: the webmail refused the moved webmail's operator file merged in, so nothing of it"
+			say "  was carried and the install's own was written. Carry its settings by hand from"
+			say "  $OLD_CONFIG, or in the admin app. The webmail said:"
+			printf '%s\n' "$checked" | sed 's/^/  /'
+			install_yaml signin >"$DIR/config/imapio.yaml"
+		fi
+		rm "$report"
+	else
+		install_yaml signin >"$DIR/config/imapio.yaml"
 	fi
 	chown 65532:65532 "$DIR/config/imapio.yaml"
 	chmod 400 "$DIR/config/imapio.yaml"
@@ -864,7 +1348,7 @@ EOF
 fi
 # mox's ManageSieve, when mox offers it, goes into the bundled block after its smtp line: on a new
 # install as on a re-run after mox gained it.
-if [ -n "$SIEVE" ] && ! grep -q '^  sieve:' "$DIR/config/imapio.yaml"; then
+if [ -n "$SIEVE" ] && ! sed -n '/^bundled:$/,/^[^ ]/p' "$DIR/config/imapio.yaml" | grep -q '^  sieve:'; then
 	sed -i "/^bundled:\$/,/^[^ ]/ s|^\(  smtp: .*\)\$|\1\n$SIEVE_YAML|" "$DIR/config/imapio.yaml"
 	grep -qxF "$SIEVE_YAML" "$DIR/config/imapio.yaml" ||
 		die "could not add ManageSieve to $DIR/config/imapio.yaml; add this line to bundled by hand: $SIEVE_YAML"
@@ -967,4 +1451,15 @@ elif [ -n "$ADMIN" ]; then
 	fi
 else
 	say "Setup is finished. Administrators sign in to the admin app with their mailbox address."
+fi
+if [ -n "$MOVE_FROM" ]; then
+	say "Moved in:       $MOVED_PEOPLE people, $MOVED_ADMINS administrators, from $MOVE_FROM (left as it was)"
+	say "Its people sign in here with the same passwords, and their mailboxes' stored passwords still open."
+	if [ "$MOVED_ADMINS" = 0 ]; then
+		say "No administrator came with it, so the admin app has nobody. Make one, with their sign-in address:"
+		say "  echo \"UPDATE users SET is_administrator = true WHERE sign_in_address = 'alice@example.com'\" |"
+		say "    $ENGINE compose -f $DIR/compose.yaml --env-file $DIR/.env exec -T postgres psql -U imapio"
+	fi
+	say "Its old address now needs a --redirect (or --forward) to https://$MAIL_HOST on a re-run, once its"
+	say "proxy is stopped. Remove its stopped stack when you no longer need it."
 fi

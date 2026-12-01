@@ -1,4 +1,4 @@
-# The simulated internet: a DNS server, a certificate authority, two fresh servers and a mail client,
+# The simulated internet: a DNS server, a certificate authority, three fresh servers and a mail client,
 # alone on a private network. Nothing here reaches the real internet once the images are present.
 # test/run.sh drives it; test/work/ holds what it generates and is shared with the containers.
 #
@@ -62,6 +62,14 @@ services:
     hostname: outside
     networks:
       sim: {ipv4_address: 192.0.2.20}
+
+  # A server already running Imapio's webmail on its own, with the mailboxes of the other two, which
+  # moves into a new install of example.net with --webmail-from.
+  moved:
+    <<: *server
+    hostname: moved
+    networks:
+      sim: {ipv4_address: 192.0.2.30}
 
   # A person's mail program and browser, out on the network.
   client:

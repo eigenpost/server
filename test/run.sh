@@ -8,11 +8,17 @@
 # service on the server's loopback and redirects), and a second run of the install upgrades without
 # losing anything. The other server
 # installs unattended, with --admin, first with upstream mox and then, on its re-run, with Imapio's mox,
-# which turns ManageSieve on. Everything is torn down at the end; KEEP=1 keeps it.
+# which turns ManageSieve on. A third server runs Imapio's webmail on its own (the previous release, with
+# its Postgres, keys and an operator file with a brand), signed in to the other two's mailboxes, and moves
+# into a new install with --webmail-from: its person signs in with the same password, a mailbox's stored
+# password still opens, the brand shows, setup is not offered, and the old webmail's data is untouched.
+# Everything is torn down at the end; KEEP=1 keeps it.
 #
 # Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default imapio-webmail:dev;
 # `make webmail-image` builds it) and Imapio's mox in $MOX_IMAGE (default imapio-mox:sieve; `make
-# mox-image` builds it). Internet is needed only to pull missing images.
+# mox-image` builds it). Internet is needed only to pull missing images. The old webmail is
+# $OLD_WEBMAIL_IMAGE (default the webmail's previous release from ghcr.io), or $WEBMAIL_IMAGE when that
+# can't be pulled.
 
 set -eu
 
@@ -21,6 +27,7 @@ ROOT=$(dirname "$TEST")
 WORK=$TEST/work
 WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-imapio-webmail:dev}
 MOX_IMAGE=${MOX_IMAGE:-imapio-mox:sieve}
+OLD_WEBMAIL_IMAGE=${OLD_WEBMAIL_IMAGE:-ghcr.io/imapio/webmail:0.5.0}
 
 pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
 UPSTREAM_MOX_IMAGE=$(pin MOX_IMAGE_PIN)
@@ -115,6 +122,10 @@ docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
 for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
+if ! docker image inspect "$OLD_WEBMAIL_IMAGE" >/dev/null 2>&1 && ! docker pull "$OLD_WEBMAIL_IMAGE"; then
+	log "$OLD_WEBMAIL_IMAGE can't be pulled; the old webmail runs $WEBMAIL_IMAGE"
+	OLD_WEBMAIL_IMAGE=$WEBMAIL_IMAGE
+fi
 sim --profile tools down -v --remove-orphans >/dev/null 2>&1 || log "nothing left from an earlier run"
 rm -rf "$WORK"
 mkdir -p "$WORK/zones"
@@ -162,9 +173,9 @@ for zone in example.com example.org example.net 2.0.192.in-addr.arpa; do write_z
 
 # --- The simulated internet -----------------------------------------------------------------------
 
-log "Starting DNS, Pebble and two fresh servers"
-sim up -d dns pebble server outside
-for box in server outside; do
+log "Starting DNS, Pebble and three fresh servers"
+sim up -d dns pebble server outside moved
+for box in server outside moved; do
 	tries=0
 	until sim exec -T "$box" docker info >/dev/null 2>&1; do
 		tries=$((tries + 1))
@@ -177,8 +188,13 @@ pass "simulated internet up"
 
 log "Loading the images into the servers (they have no internet)"
 docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$SITE_IMAGE"
-for box in server outside; do sim exec -T "$box" docker load -i /work/images.tar; done
+for box in server outside moved; do sim exec -T "$box" docker load -i /work/images.tar; done
 rm -f "$WORK/images.tar"
+if [ "$OLD_WEBMAIL_IMAGE" != "$WEBMAIL_IMAGE" ]; then
+	docker save -o "$WORK/old-webmail.tar" "$OLD_WEBMAIL_IMAGE"
+	sim exec -T moved docker load -i /work/old-webmail.tar
+	rm -f "$WORK/old-webmail.tar"
+fi
 
 log "Starting the web site already on the server under test"
 # As an existing webmail is in production: a container listening on the server's loopback only.
@@ -228,7 +244,7 @@ refused() {
 		cat "$WORK/refused.log"
 		die "install.sh on $box took: $*"
 	fi
-	grep -qF "$want" "$WORK/refused.log" || {
+	grep -qF -- "$want" "$WORK/refused.log" || {
 		cat "$WORK/refused.log"
 		die "install.sh on $box refused $*, but not saying: $want"
 	}
@@ -475,6 +491,100 @@ client redirect https://www.example.org/anything https://example.net/welcome
 client redirect "https://old.example.org/a/b?c=1" "https://example.org/a/b?c=1"
 [ "$(sim exec -T outside grep -c '^redirect ' /opt/imapio/sites.conf)" = 2 ] || die "sites.conf does not hold both redirects"
 pass "the re-run changed www.example.org's redirect to a page and added old.example.org's; both have certificates"
+
+# --- A webmail moved in --------------------------------------------------------------------------
+
+OLD=/srv/webmail
+moved() { sim exec -T moved "$@"; }
+# Compose for the old webmail, from its folder, as its operator runs it.
+old_stack() { moved sh -c "cd $OLD && docker compose -f compose.prod.yaml --env-file .env.prod $*"; }
+# The test client inside the moved server, at the old webmail's plain loopback port.
+old_client() {
+	moved docker run --rm --network host -e CA_FILE=/work/ca.pem -e WEBMAIL_HOST=old \
+		-e WEBMAIL_BASE=http://127.0.0.1:8090 -v /src/test/client.py:/client.py:ro -v /work:/work \
+		"$SITE_IMAGE" python /client.py "$@"
+}
+# What the old webmail keeps: its files and every row of its database.
+old_fingerprint() {
+	moved sh -c "cd $OLD && sha256sum .env.prod keys/keyset.json config/imapio.yaml config/brands/example-org.svg &&
+		docker compose -f compose.prod.yaml --env-file .env.prod exec -T postgres pg_dump -U webmail -d webmail --data-only | sha256sum"
+}
+
+log "Starting the webmail on its own on the moved server ($OLD_WEBMAIL_IMAGE), with the other two's mailboxes"
+# Its mailboxes' TLS ports, in plain on this server: the install's webmail trusts no test CA.
+moved docker run -d --name relay --network host --restart unless-stopped \
+	-v /src/test/relay.py:/relay.py:ro -v /work/ca.pem:/ca.pem:ro "$SITE_IMAGE" python /relay.py /ca.pem \
+	10143=mail.example.org:993 10465=mail.example.org:465 10144=mail.example.com:993 10466=mail.example.com:465 >/dev/null
+moved mkdir -p "$OLD/config/brands" "$OLD/keys"
+moved cp /src/test/old-webmail/compose.prod.yaml "$OLD/"
+moved cp /src/test/old-webmail/imapio.yaml "$OLD/config/"
+moved cp /src/test/old-webmail/example-org.svg "$OLD/config/brands/"
+moved chown 65532:65532 "$OLD/keys"
+OLD_DB_PASSWORD=sim-$(date +%s)-db
+cat >"$WORK/old.env" <<EOF
+IMAPIO_IMAGE=${OLD_WEBMAIL_IMAGE%:*}
+IMAPIO_VERSION=${OLD_WEBMAIL_IMAGE##*:}
+POSTGRES_IMAGE=$POSTGRES_IMAGE
+POSTGRES_USER=webmail
+POSTGRES_DB=webmail
+POSTGRES_PASSWORD=$OLD_DB_PASSWORD
+IMAPIO_DATABASE_URL=postgres://webmail:$OLD_DB_PASSWORD@postgres:5432/webmail?sslmode=disable
+IMAPIO_MASTER_KEY=$(head -c 32 /dev/urandom | base64)
+IMAPIO_COOKIE_SECURE=false
+IMAPIO_BOOTSTRAP_ADMIN_EMAIL=bob@example.org
+EOF
+moved cp /work/old.env "$OLD/.env.prod"
+rm "$WORK/old.env"
+old_stack run --rm keys init --out /etc/imapio-keys/keyset.json
+old_stack up -d
+tries=0
+until moved wget -q -O /dev/null http://127.0.0.1:8090/healthz; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 60 ] || die "the old webmail did not start"
+	sleep 2
+done
+OLD_TOKEN=$(old_client login bob@example.org "$BOB_PASSWORD")
+old_client add-account "$OLD_TOKEN" alice@example.com "$ALICE_PASSWORD"
+old_client account-opens "$OLD_TOKEN" alice@example.com
+pass "old webmail up on its own: bob@example.org signed in, alice@example.com added with her stored password"
+
+log "Moving it into a new install of example.net"
+refused moved "the webmail in $OLD is still running" --domain example.net --webmail-from "$OLD"
+old_stack stop backend
+old_fingerprint >"$WORK/old-before.sum"
+refused moved "--admin and --webmail-from don't go together" --domain example.net --webmail-from "$OLD" --admin bob@example.net
+moved sh -c '! test -e /opt/imapio' || die "a refused move wrote files"
+install moved 1 192.0.2.10 --domain example.net --webmail-from "$OLD"
+! grep -q 'setup?code=' "$WORK/moved-1.log" || die "the move printed a setup link"
+grep -q '^Setup is finished' "$WORK/moved-1.log" || die "the move did not say setup is finished"
+grep -q '^Database: 1 people, 2 mailboxes, 1 administrators$' "$WORK/moved-1.log" || die "the move did not bring the database"
+grep -q 'left out: the servers entry for example.net; .*, with that entry.s brand$' "$WORK/moved-1.log" ||
+	die "the old entry for the install's own domain was not replaced"
+grep -q 'carried: the servers entry for example.org$' "$WORK/moved-1.log" || die "example.org's entry was not carried"
+grep -q '^Config: brands copied$' "$WORK/moved-1.log" || die "the brand files were not copied"
+grep -q '^  example.net added to who may sign in$' "$WORK/moved-1.log" || die "example.net may not sign in"
+[ "$(moved sh -c "grep -c 'host: \"mail.example.net\", port: 143' /opt/imapio/config/imapio.yaml")" = 2 ] ||
+	die "example.net does not go to the install's mail server"
+moved grep -q 'name: "Example Net Mail"' /opt/imapio/config/imapio.yaml || die "example.net's brand was lost"
+moved cmp "$OLD/keys/keyset.json" /opt/imapio/keys/keyset.json || die "the keyset was not carried"
+pass "moved in: database loaded and migrated, keyset and brand files copied, the operator file merged with example.net given to mox; no setup link"
+
+log "Checking the moved webmail over HTTPS"
+records "$WORK/moved-1.log" >>"$WORK/zones/example.net.records"
+write_zone example.net
+await_dns mail.example.net 192.0.2.30
+await_dns admin.example.net 192.0.2.30
+client wait-https https://mail.example.net/healthz https://admin.example.net/healthz
+client_at mail.example.net setup-done
+client_at mail.example.net brand bob@example.org "$BOB_PASSWORD" "Example Org Mail"
+MOVED_TOKEN=$(client_at mail.example.net login bob@example.org "$BOB_PASSWORD")
+client_at mail.example.net account-opens "$MOVED_TOKEN" alice@example.com
+client_at admin.example.net login bob@example.org "$BOB_PASSWORD" >/dev/null
+pass "bob signs in with the same password and is still administrator, on admin.example.net; alice's stored password opens her mailbox; the brand and its logo show"
+
+old_fingerprint >"$WORK/old-after.sum"
+diff "$WORK/old-before.sum" "$WORK/old-after.sum" || die "the move changed the old webmail's data"
+pass "the old webmail's files and database are as they were"
 
 # --- The admin secret never shows -----------------------------------------------------------------
 

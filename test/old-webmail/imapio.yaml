@@ -1,0 +1,31 @@
+# The old webmail's operator file. The mailboxes of example.org and example.com are on the other two
+# servers, reached through test/relay.py on this one; example.net becomes this server's own domain when
+# the install moves the webmail in, so its entry gives way to the install's mail server, brand and all.
+signin:
+  allow: ["example.org", "example.com"]
+
+addAccount:
+  allow: ["example.com"]
+
+servers:
+  - domains: ["example.org"]
+    imap: {host: "192.0.2.30", port: 10143, tls: "none"}
+    smtp: {host: "192.0.2.30", port: 10465, tls: "none"}
+    brand:
+      name: "Example Org Mail"
+      logo: brands/example-org.svg
+      accent: "#2563eb"
+  - domains: ["example.com"]
+    imap: {host: "192.0.2.30", port: 10144, tls: "none"}
+    smtp: {host: "192.0.2.30", port: 10466, tls: "none"}
+  - domains: ["example.net"]
+    imap: {host: "192.0.2.30", port: 10145, tls: "none"}
+    smtp: {host: "192.0.2.30", port: 10467, tls: "none"}
+    brand:
+      name: "Example Net Mail"
+
+limits:
+  signin: {attempts: 10, window: 15m}
+
+webmail: "https://webmail.example.net"
+trustProxy: ["172.16.0.0/12"]

@@ -30,6 +30,45 @@ For an unattended install, `--admin alice@example.com` names the first administr
 install makes the mailbox, prints its one-time password, gives the admin app `admin.<domain>` (or the
 `--admin-host` names, once per host), and there is no browser setup.
 
+## Moving a webmail in
+
+A server that already runs Imapio's webmail on its own (the webmail's `compose.prod.yaml` folder, with
+`.env.prod`, `keys/` and `config/`) moves into a new install with everything it holds: people, sessions,
+settings, contacts, stored mailbox passwords, keys and brands. Stop the webmail, keeping its database
+running, then install into a folder of its own:
+
+```sh
+cd /opt/webmail && docker compose -f compose.prod.yaml --env-file .env.prod stop backend caddy
+sh install.sh --domain example.com --webmail-from /opt/webmail
+```
+
+With its database stopped too, `--webmail-dump webmail.dump` loads a dump of it instead
+(`pg_dump --format=custom`, as the webmail's backup guide makes it). The install only reads the old
+folder and database. It refuses an install folder that already holds one, an old webmail still running,
+and `--admin`.
+
+- **The database** is dumped from the old Postgres, loaded into the install's in one transaction and
+  brought to the install's version by the webmail's own migrate. A failed load keeps nothing, so the
+  install can simply be run again.
+- **The keys**: `keys/keyset.json` is copied, and `IMAPIO_MASTER_KEY` comes into the install's `.env`,
+  so stored passwords open and signed-in browsers stay signed in.
+- **The administrator**: the old `IMAPIO_BOOTSTRAP_ADMIN_EMAIL` is made administrator outright. Setup
+  isn't offered, since the webmail has people; the admin app gets the old file's `admin.hosts`, the
+  hosts set in its admin app, or `admin.<domain>`.
+- **The operator file** is merged into the install's. `signin` (with the install's domain added to a
+  list that has one), `addAccount`, `assistants`, `providers`, `default`, `limits`, `push` and the
+  `servers` entries come along, and every other file in `config/` (brand images, secret files) with
+  them. A `servers` entry naming the install's domain would send its people to the old mail server, so
+  that domain gets a first entry of its own on the install's mail server, carrying the old entry's
+  brand; an entry naming only that domain is left out. `webmail`, `trustProxy` and `bundled` are the
+  install's own; `systemMail` is left out, since its password is not carried (set it in the admin app).
+  The install prints each block it carried or left out, and why. The result is checked with the
+  webmail's own `config show`; a file it refuses falls back to the install's own, and the install says
+  so.
+
+Settings made in the old admin app live in its database and come along with it, and win over the file
+as before. Its old web address needs a `--redirect` to the mail host once its proxy is stopped.
+
 ## Other web sites on the server
 
 mox takes ports 80 and 443, so any web site already on the server is served through mox from then on,
@@ -120,7 +159,14 @@ client gets each over HTTPS with a valid certificate, the forwarded site sees th
 client's address in `X-Forwarded-For`, and the redirect keeps the path. Sites on the mail host, an
 admin host or mox's admin port, and a non-HTTP URL, are refused before anything is written; the
 upgrade keeps `sites.conf`; the unattended server's re-run changes one redirect to a page and adds
-another. It needs the
+another. A third server runs the webmail on its own, its previous release (`OLD_WEBMAIL_IMAGE`, the
+current image when that can't be pulled) with Postgres, keys and an operator file with a brand, signed
+in to the other two servers' mailboxes through a small relay that hands their TLS ports to it in plain,
+then moves into a new install of `example.net` with `--webmail-from`: the install refuses while the old
+webmail runs, and with `--admin`; afterwards its person signs in over HTTPS with the same password and
+is still administrator, on the default admin host, a mailbox added before the move opens with its
+stored password, the brand and its logo show, setup is not offered, and the old webmail's files and
+database are unchanged. It needs the
 webmail image built from the webmail's current branch, `make webmail-image WEBMAIL_SRC=../imapio`, and
 Imapio's mox, `make mox-image MOX_SRC=../imapio-mox` (`imapio-mox:sieve`).
 
