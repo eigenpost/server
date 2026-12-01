@@ -76,7 +76,8 @@ services:
       IMAPIO_BOOTSTRAP_ADMIN_EMAIL: ${IMAPIO_BOOTSTRAP_ADMIN_EMAIL}
     volumes:
       - ./config:/etc/imapio:ro
-      - ./keys:/etc/imapio-keys:ro
+      # Writable: the admin app rotates the keys.
+      - ./keys:/etc/imapio-keys
     # mox answers its admin interface only to its own name, so the webmail reaches mox by the mail
     # host's name, here on loopback rather than the public address where nothing private listens.
     extra_hosts:
