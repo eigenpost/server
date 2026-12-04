@@ -360,8 +360,8 @@ client setup-step signin
 client put-setting "$TOKEN" signIn '{"allow": ["example.com"], "block": []}'
 client setup-step hosts
 client put-setting "$TOKEN" adminHosts '{"hosts": ["admin.example.com", "manage.example.net"]}'
-client setup-step brand
-pass "setup refused without the code; code, bundled server, first administrator, sign-in and admin hosts set"
+client setup-step done
+pass "setup refused without the code; code, bundled server, first administrator, sign-in and admin hosts set; saving the hosts ends setup"
 
 log "The admin hosts set in setup get their records, certificates and the admin app"
 add_record admin.example.com 192.0.2.10 example.com
