@@ -31,6 +31,8 @@ has no HTTPS of its own.
     client.py setup-closed CODE                         require setup to be over and the code to answer 404
     client.py send HOST USER PASSWORD TO SUBJECT        send over submission (465)
     client.py closed HOST PORT...                       fail if any port answers from outside
+    client.py caldav HOST USER PASSWORD                 require /.well-known/caldav to lead to calendars that
+                                                        answer the account's password and refuse a wrong one
     client.py sieve-starttls HOST                       require ManageSieve on 4190 with a valid certificate
                                                         after STARTTLS
     client.py set-filters TOKEN JSON                    save filter rules through the webmail and make them
@@ -459,6 +461,39 @@ def cmd_count(args):
     if got != want:
         fail(f"{got} {subject!r} for {user}, want {want}")
     print(f"{user} has {want} {subject!r}, still after {seconds}s")
+
+
+def propfind(host, path, user, password):
+    """A Depth 0 PROPFIND for the signed-in principal, as a phone's calendar app starts; returns
+    (status, body)."""
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>'
+    )
+    auth = base64.b64encode(f"{user}:{password}".encode()).decode()
+    conn = http.client.HTTPSConnection(host, 443, context=context(), timeout=30)
+    try:
+        conn.request("PROPFIND", path, body=body, headers={
+            "Authorization": "Basic " + auth, "Depth": "0", "Content-Type": "application/xml; charset=utf-8"})
+        response = conn.getresponse()
+        return response.status, response.read().decode(errors="replace")
+    finally:
+        conn.close()
+
+
+def cmd_caldav(args):
+    host, user, password = args
+    status, location, _ = get_once(f"https://{host}/.well-known/caldav")
+    if status not in (301, 302, 303, 307, 308) or not location:
+        fail(f"/.well-known/caldav on {host}: {status}, expected a redirect")
+    path = urllib.parse.urlsplit(urllib.parse.urljoin(f"https://{host}/", location)).path
+    status, body = propfind(host, path, user, password)
+    if status != 207 or "current-user-principal" not in body:
+        fail(f"PROPFIND {path} as {user}: {status} {body[:200]}")
+    status, _ = propfind(host, path, user, password + "-wrong")
+    if status != 401:
+        fail(f"PROPFIND {path} with a wrong password: {status}, expected 401")
+    print(path)
 
 
 def cmd_sieve_starttls(args):
@@ -942,6 +977,7 @@ COMMANDS = {
     "send": cmd_send,
     "expect": cmd_expect,
     "closed": cmd_closed,
+    "caldav": cmd_caldav,
     "sieve-starttls": cmd_sieve_starttls,
     "set-filters": cmd_set_filters,
     "set-auto-reply": cmd_set_auto_reply,

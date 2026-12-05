@@ -396,6 +396,8 @@ client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
 client_at manage.example.net login-refused alice@example.com "$ALICE_PASSWORD"
 client login alice@example.com "$ALICE_PASSWORD" >/dev/null
 pass "alice refused with 403 administrator_required on both admin hosts; signs in to the webmail"
+client caldav mail.example.com alice@example.com "$ALICE_PASSWORD" >/dev/null
+pass "calendars from outside: /.well-known/caldav leads to CalDAV over HTTPS, alice's password opens it, a wrong one is refused"
 
 # --- 5 and 6. Mail out and in ---------------------------------------------------------------------
 
@@ -484,6 +486,8 @@ install outside 2 192.0.2.10 --admin-host console.example.org \
 	--redirect www.example.org=https://example.net/welcome --redirect old.example.org=https://example.org/
 sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
 	die "the upgrade to a mox with ManageSieve did not turn it on"
+sim exec -T outside sh -c 'grep -q "CalDAVHTTPS:" /opt/imapio/mox/config/mox.conf && grep -q "CalDAVHTTP:" /opt/imapio/mox/config/mox.conf' ||
+	die "the upgrade to a mox with calendars did not turn them on"
 sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/imapio.yaml ||
 	die "the new admin host is not in imapio.yaml"
 grep -q '^Password: *unchanged' "$WORK/outside-2.log" || die "adding an admin host changed the password"
@@ -497,6 +501,8 @@ client_at console.example.org login bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "an admin host added on a re-run gets its record, certificate and the admin app; the others stay"
 client_at mail.example.org filters-available "$(client_at mail.example.org login bob@example.org "$BOB_PASSWORD")"
 pass "the re-run with Imapio's mox turned ManageSieve on, and the webmail offers filters and auto-reply"
+client caldav mail.example.org bob@example.org "$BOB_PASSWORD" >/dev/null
+pass "the same re-run turned calendars on: /.well-known/caldav on mail.example.org opens with bob's password"
 await_dns old.example.org 192.0.2.20
 client redirect https://www.example.org/anything https://example.net/welcome
 client redirect "https://old.example.org/a/b?c=1" "https://example.org/a/b?c=1"

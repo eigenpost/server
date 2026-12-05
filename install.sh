@@ -753,6 +753,22 @@ SIEVE=
 if moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q 'ManageSieve:'; then
 	SIEVE=1
 fi
+# Calendars, when this mox offers CalDAV: over HTTPS on the public listener for phones and calendar
+# apps, and over plain HTTP on loopback, beside the admin interface, for the webmail.
+CALDAV=
+if moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q 'CalDAVHTTPS:'; then
+	CALDAV=1
+fi
+caldav_listener() {
+	if [ "$1" = public ]; then
+		say "${T}${T}CalDAVHTTPS:"
+		say "${T}${T}${T}Enabled: true"
+	else
+		say "${T}${T}CalDAVHTTP:"
+		say "${T}${T}${T}Enabled: true"
+		say "${T}${T}${T}Port: 1080"
+	fi
+}
 sieve_listener() {
 	say "${T}${T}ManageSieve:"
 	say "${T}${T}${T}Enabled: true"
@@ -779,6 +795,25 @@ if [ -f "$MOXCONF/mox.conf" ]; then
 			mv "$MOXCONF/mox.conf.before-sieve" "$MOXCONF/mox.conf"
 			SIEVE=
 			say "mox.conf: could not enable ManageSieve; left as it was. Add a ManageSieve listener by hand."
+		fi
+	fi
+	# Likewise CalDAV, in a mox.conf written before mox offered it: before the public listener's
+	# MTASTSHTTPS and the internal one's AdminHTTP.
+	if [ -n "$CALDAV" ] && ! grep -q 'CalDAVHTTPS:' "$MOXCONF/mox.conf"; then
+		cp "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-caldav"
+		while IFS= read -r line; do
+			case $line in
+			"${T}${T}MTASTSHTTPS:") caldav_listener public ;;
+			"${T}${T}AdminHTTP:") caldav_listener internal ;;
+			esac
+			printf '%s\n' "$line"
+		done <"$MOXCONF/mox.conf.before-caldav" >"$MOXCONF/mox.conf"
+		if moxrun mox mox config test >/dev/null 2>&1; then
+			rm "$MOXCONF/mox.conf.before-caldav"
+			say "mox.conf: calendars enabled"
+		else
+			mv "$MOXCONF/mox.conf.before-caldav" "$MOXCONF/mox.conf"
+			say "mox.conf: could not enable calendars; left as it was. Add CalDAVHTTPS and CalDAVHTTP listeners by hand."
 		fi
 	fi
 else
@@ -819,6 +854,7 @@ else
 		[ -z "$SIEVE" ] || sieve_listener public
 		say "${T}${T}AutoconfigHTTPS:"
 		say "${T}${T}${T}Enabled: true"
+		[ -z "$CALDAV" ] || caldav_listener public
 		say "${T}${T}MTASTSHTTPS:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}WebserverHTTP:"
@@ -842,6 +878,7 @@ else
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}Port: 1080"
 		say "${T}${T}${T}Path: /account/"
+		[ -z "$CALDAV" ] || caldav_listener internal
 		say "${T}${T}AdminHTTP:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}Port: 1080"
