@@ -1,7 +1,8 @@
-# The old webmail's operator file. The mailboxes of example.org and example.com are on the other two
-# servers, reached through test/relay.py on this one. example.net and team.example.net are on this
-# server's own Stalwart, in plain on ports only the simulation uses. example.net becomes the install's
-# domain when the webmail moves in, so its entry gives way to the install's mail server, brand and all;
+# The old webmail's operator file, under its name from before the rename to Eigenpost, which the move
+# must still find. The mailboxes of example.org and example.com are on the other two servers, reached
+# through test/relay.py on this one. example.net and team.example.net are on this server's own
+# Stalwart, in plain on ports only the simulation uses. example.net becomes the install's domain when
+# the webmail moves in, so its entry gives way to the install's mail server, brand and all;
 # team.example.net's is carried, and taken out by hand once the install's mail server serves it.
 signin:
   allow: ["example.org", "example.com", "example.net", "team.example.net"]

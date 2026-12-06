@@ -1,9 +1,9 @@
-# The webmail image the simulation runs; built from a checkout of imapio/webmail.
-WEBMAIL_IMAGE ?= imapio-webmail:dev
-WEBMAIL_SRC ?= ../imapio
-# Imapio's mox, with Sieve, built from a checkout of the fork until its image is published.
-MOX_IMAGE ?= imapio-mox:sieve
-MOX_SRC ?= ../imapio-mox
+# The webmail image the simulation runs; built from a checkout of eigenpost/webmail.
+WEBMAIL_IMAGE ?= eigenpost-webmail:dev
+WEBMAIL_SRC ?= ../webmail
+# Eigenpost's mox, with Sieve, built from a checkout of the fork until its image is published.
+MOX_IMAGE ?= eigenpost-mox:sieve
+MOX_SRC ?= ../mox
 SHELLCHECK_IMAGE := koalaman/shellcheck:v0.10.0
 
 .PHONY: test lint webmail-image mox-image

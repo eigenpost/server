@@ -7,8 +7,10 @@
 # from outside, web sites that were on the server before keep working through mox (a forward to a
 # service on the server's loopback and redirects), and a second run of the install upgrades without
 # losing anything. The other server
-# installs unattended, with --admin, first with upstream mox and then, on its re-run, with Imapio's mox,
-# which turns ManageSieve on. A third server is a production server before its move: Imapio's webmail on
+# installs unattended, with --admin, first with upstream mox; it is then turned into an install made
+# before the rename to Eigenpost (in /opt/imapio, with the old names), and its re-run, with Eigenpost's
+# mox, turns ManageSieve on and takes it to the new names. A third server is a production server before
+# its move, from before the rename: Imapio's webmail on
 # its own (the previous release, with its Postgres, keys and an operator file with a brand), signed in to
 # the other two's mailboxes and to its own Stalwart's, which serves two domains, and a proxy holding 80
 # and 443 in front of another webmail on loopback. It moves as the production runbook says: inbound
@@ -19,20 +21,21 @@
 # untouched; and the rollback brings mail back to Stalwart, timed.
 # Everything is torn down at the end; KEEP=1 keeps it.
 #
-# Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default imapio-webmail:dev;
-# `make webmail-image` builds it) and Imapio's mox in $MOX_IMAGE (default imapio-mox:sieve; `make
+# Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default eigenpost-webmail:dev;
+# `make webmail-image` builds it) and Eigenpost's mox in $MOX_IMAGE (default eigenpost-mox:sieve; `make
 # mox-image` builds it). Internet is needed only to pull missing images. The old webmail is
-# $OLD_WEBMAIL_IMAGE (default the webmail's previous release from ghcr.io), or $WEBMAIL_IMAGE when that
-# can't be pulled.
+# $OLD_WEBMAIL_IMAGE, a release from before the rename that reads the old IMAPIO_ names; the current
+# webmail reads only the new ones, so it can't stand in.
 
 set -eu
 
 TEST=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$TEST")
 WORK=$TEST/work
-WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-imapio-webmail:dev}
-MOX_IMAGE=${MOX_IMAGE:-imapio-mox:sieve}
-OLD_WEBMAIL_IMAGE=${OLD_WEBMAIL_IMAGE:-ghcr.io/imapio/webmail:0.5.0}
+WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-eigenpost-webmail:dev}
+MOX_IMAGE=${MOX_IMAGE:-eigenpost-mox:sieve}
+# Releases from before the rename moved to ghcr.io/eigenpost/webmail under their old tags.
+OLD_WEBMAIL_IMAGE=${OLD_WEBMAIL_IMAGE:-ghcr.io/eigenpost/webmail:0.5.0}
 
 pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
 UPSTREAM_MOX_IMAGE=$(pin MOX_IMAGE_PIN)
@@ -70,7 +73,7 @@ cleanup() {
 	status=$?
 	if [ "$status" -ne 0 ]; then
 		log "Logs of the install under test"
-		sim exec -T server sh -c 'cd /opt/imapio 2>/dev/null && docker compose logs --tail 60 mox backend' ||
+		sim exec -T server sh -c 'cd /opt/eigenpost 2>/dev/null && docker compose logs --tail 60 mox backend' ||
 			log "no install logs to show"
 	fi
 	if [ -n "${KEEP:-}" ]; then
@@ -124,16 +127,16 @@ client_has() {
 log "Preflight"
 docker compose version >/dev/null || die "docker compose is needed"
 docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 ||
-	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../imapio"
+	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../webmail"
 docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
-	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../imapio-mox"
+	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../mox"
 for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE" "$STALWART_IMAGE" "$PROXY_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
-if ! docker image inspect "$OLD_WEBMAIL_IMAGE" >/dev/null 2>&1 && ! docker pull "$OLD_WEBMAIL_IMAGE"; then
-	log "$OLD_WEBMAIL_IMAGE can't be pulled; the old webmail runs $WEBMAIL_IMAGE"
-	OLD_WEBMAIL_IMAGE=$WEBMAIL_IMAGE
-fi
+docker image inspect "$OLD_WEBMAIL_IMAGE" >/dev/null 2>&1 || docker pull "$OLD_WEBMAIL_IMAGE" ||
+	die "no $OLD_WEBMAIL_IMAGE; set OLD_WEBMAIL_IMAGE to a webmail release from before the rename"
+[ "$OLD_WEBMAIL_IMAGE" != "$WEBMAIL_IMAGE" ] ||
+	die "OLD_WEBMAIL_IMAGE must be a release from before the rename, not the webmail under test"
 sim --profile tools down -v --remove-orphans >/dev/null 2>&1 || log "nothing left from an earlier run"
 rm -rf "$WORK"
 mkdir -p "$WORK/zones"
@@ -198,12 +201,8 @@ log "Loading the images into the servers (they have no internet)"
 docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$SITE_IMAGE"
 for box in server outside moved; do sim exec -T "$box" docker load -i /work/images.tar; done
 rm -f "$WORK/images.tar"
-# The moved server's old software: its mail server, its proxy and, when it differs, its webmail.
-if [ "$OLD_WEBMAIL_IMAGE" != "$WEBMAIL_IMAGE" ]; then
-	docker save -o "$WORK/old-server.tar" "$STALWART_IMAGE" "$PROXY_IMAGE" "$OLD_WEBMAIL_IMAGE"
-else
-	docker save -o "$WORK/old-server.tar" "$STALWART_IMAGE" "$PROXY_IMAGE"
-fi
+# The moved server's old software: its mail server, its proxy and its webmail.
+docker save -o "$WORK/old-server.tar" "$STALWART_IMAGE" "$PROXY_IMAGE" "$OLD_WEBMAIL_IMAGE"
 sim exec -T moved docker load -i /work/old-server.tar
 rm -f "$WORK/old-server.tar"
 
@@ -229,7 +228,7 @@ pass "test CA trusted"
 # --- 1. Install from nothing ----------------------------------------------------------------------
 
 # Runs install.sh on server $1, with the remaining arguments, and keeps its output in work/$1-$2.log.
-# It runs the mox image in $INSTALL_MOX_IMAGE, Imapio's unless set.
+# It runs the mox image in $INSTALL_MOX_IMAGE, Eigenpost's unless set.
 install() {
 	box=$1
 	run=$2
@@ -237,11 +236,11 @@ install() {
 	port25=$3
 	shift 3
 	sim exec -T \
-		-e IMAPIO_ACME_DIRECTORY=https://pebble:14000/dir \
-		-e IMAPIO_EXTRA_CA=/work/ca.pem \
-		-e IMAPIO_WEBMAIL_IMAGE="$WEBMAIL_IMAGE" \
-		-e IMAPIO_MOX_IMAGE="${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" \
-		-e IMAPIO_PORT25_CHECK="$port25" \
+		-e EIGENPOST_ACME_DIRECTORY=https://pebble:14000/dir \
+		-e EIGENPOST_EXTRA_CA=/work/ca.pem \
+		-e EIGENPOST_WEBMAIL_IMAGE="$WEBMAIL_IMAGE" \
+		-e EIGENPOST_MOX_IMAGE="${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" \
+		-e EIGENPOST_PORT25_CHECK="$port25" \
 		"$box" sh /src/install.sh --yes "$@" >"$WORK/$box-$run.log" 2>&1 || status=$?
 	cat "$WORK/$box-$run.log"
 	[ "${status:-0}" -eq 0 ] || die "install.sh on $box failed ($status)"
@@ -279,7 +278,7 @@ add_record() {
 log "Installing example.org on the outside server, unattended, with upstream mox"
 INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org \
 	--redirect www.example.org=https://example.net/
-sim exec -T outside sh -c '! grep -q ManageSieve: /opt/imapio/mox/config/mox.conf && ! grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
+sim exec -T outside sh -c '! grep -q ManageSieve: /opt/eigenpost/mox/config/mox.conf && ! grep -q "^  sieve:" /opt/eigenpost/config/eigenpost.yaml' ||
 	die "ManageSieve configured for a mox without it"
 grep -q 'Outbound port 25: BLOCKED' "$WORK/outside-1.log" || die "a closed port 25 was not reported"
 BOB_PASSWORD=$(password "$WORK/outside-1.log")
@@ -291,7 +290,7 @@ log "Refusing sites that would take the mail host or are not a plain URL"
 refused server "mail.example.com is the mail host" --domain example.com --forward mail.example.com=http://127.0.0.1:8888
 refused server "must start with http:// or https://" --domain example.com --forward webmail.example.net=ftp://127.0.0.1/
 refused server "port 1080 is the mail server's" --domain example.com --forward webmail.example.net=http://127.0.0.1:1080
-sim exec -T server sh -c '! test -e /opt/imapio' || die "a refused install wrote files"
+sim exec -T server sh -c '! test -e /opt/eigenpost' || die "a refused install wrote files"
 pass "sites on the mail host, with a URL other than http or https, or on mox's admin port refused before anything is written"
 
 log "Installing example.com on the server under test, with its domain and the sites already there"
@@ -302,13 +301,13 @@ grep -q 'Reverse DNS of 192.0.2.10: mail.example.com (matches)' "$WORK/server-1.
 SETUP_CODE=$(setup_code "$WORK/server-1.log")
 [ -n "$SETUP_CODE" ] || die "no setup link printed"
 [ -z "$(password "$WORK/server-1.log")" ] || die "a password was printed without --admin"
-sim exec -T server sh -c '! grep -q "^IMAPIO_BOOTSTRAP_ADMIN_EMAIL=" /opt/imapio/.env' ||
+sim exec -T server sh -c '! grep -q "^EIGENPOST_BOOTSTRAP_ADMIN_EMAIL=" /opt/eigenpost/.env' ||
 	die "the install named an administrator without --admin"
-[ "$(sim exec -T server cat /opt/imapio/keys/setup-code | tr -d '[:space:]')" = "$SETUP_CODE" ] ||
+[ "$(sim exec -T server cat /opt/eigenpost/keys/setup-code | tr -d '[:space:]')" = "$SETUP_CODE" ] ||
 	die "the printed code is not the webmail's"
 grep -q '^Site: *https://webmail.example.net (forward to http://127.0.0.1:8888/)$' "$WORK/server-1.log" ||
 	die "the forwarded site is not listed"
-sim exec -T server grep -qx 'redirect www.example.com https://example.org/' /opt/imapio/sites.conf ||
+sim exec -T server grep -qx 'redirect www.example.com https://example.org/' /opt/eigenpost/sites.conf ||
 	die "the redirect is not in sites.conf"
 pass "server installed from its domain and two sites; port 25 and reverse DNS reported; setup link printed"
 
@@ -332,10 +331,10 @@ client wait-https \
 pass "certificates issued for the mail hosts and the unattended admin host; the backend answers over HTTPS"
 
 log "Checking which app each host serves"
-client title https://mail.example.org/ "Imapio"
-client title https://admin.example.org/ "Imapio administration"
+client title https://mail.example.org/ "Eigenpost"
+client title https://admin.example.org/ "Eigenpost administration"
 # Until setup finishes, every host opens the admin app's setup.
-client title "https://mail.example.com/setup?code=$SETUP_CODE" "Imapio administration"
+client title "https://mail.example.com/setup?code=$SETUP_CODE" "Eigenpost administration"
 pass "the setup link opens the admin app; the unattended install serves the webmail and the admin app"
 
 log "Checking the sites that were on the server before"
@@ -360,7 +359,7 @@ client setup-step signin
 client put-setting "$TOKEN" signIn '{"allow": ["example.com"], "block": []}'
 client setup-step hosts
 client put-setting "$TOKEN" adminHosts '{"hosts": ["admin.example.com", "manage.example.net"]}'
-client setup-step done
+client setup-step "done"
 pass "setup refused without the code; code, bundled server, first administrator, sign-in and admin hosts set; saving the hosts ends setup"
 
 log "The admin hosts set in setup get their records, certificates and the admin app"
@@ -369,16 +368,16 @@ add_record manage.example.net 192.0.2.10 example.net
 await_dns admin.example.com 192.0.2.10
 await_dns manage.example.net 192.0.2.10
 client wait-https https://admin.example.com/healthz https://manage.example.net/healthz
-client title https://admin.example.com/ "Imapio administration"
-client title https://manage.example.net/ "Imapio administration"
+client title https://admin.example.com/ "Eigenpost administration"
+client title https://manage.example.net/ "Eigenpost administration"
 pass "admin.example.com and manage.example.net got certificates through mox and serve the admin app"
 
 log "Finishing setup"
 client finish-setup "$TOKEN"
 client setup-closed "$SETUP_CODE"
-sim exec -T server sh -c '! test -e /opt/imapio/keys/setup-code' || die "the setup code file outlived setup"
-client title https://mail.example.com/ "Imapio"
-client title https://admin.example.com/ "Imapio administration"
+sim exec -T server sh -c '! test -e /opt/eigenpost/keys/setup-code' || die "the setup code file outlived setup"
+client title https://mail.example.com/ "Eigenpost"
+client title https://admin.example.com/ "Eigenpost administration"
 pass "setup finished: the code answers 404, its file is gone, the mail host serves the webmail again"
 
 # --- 3 and 4. The dashboard -----------------------------------------------------------------------
@@ -451,8 +450,8 @@ pass "the auto-reply reached the outside mailbox once for two messages, signed f
 
 # Every file the install generated, the database excepted: mox's domains.conf changed when alice and
 # the admin hosts were added, and must not change again now.
-GENERATED='.env sites.conf config/imapio.yaml config/mox-admin-password keys/keyset.json mox/config/mox.conf mox/config/domains.conf mox/config/adminpasswd mox/config/dkim/*'
-fingerprint() { sim exec -T server sh -c "cd /opt/imapio && sha256sum $GENERATED"; }
+GENERATED='.env sites.conf config/eigenpost.yaml config/mox-admin-password keys/keyset.json mox/config/mox.conf mox/config/domains.conf mox/config/adminpasswd mox/config/dkim/*'
+fingerprint() { sim exec -T server sh -c "cd /opt/eigenpost && sha256sum $GENERATED"; }
 
 log "Running the install again (the upgrade)"
 fingerprint >"$WORK/before.sum"
@@ -477,30 +476,78 @@ client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
 client site https://webmail.example.net/ "existing site"
 pass "after the upgrade: administrator still administrator, alice and her mail still there, the site still forwarded"
 
+log "Turning the outside server's install into one made before the rename to Eigenpost"
+# As install.sh wrote it then: in /opt/imapio, IMAPIO_ names in .env with no POSTGRES_USER or
+# POSTGRES_DB, config/imapio.yaml, and its database, the database's user and its compose project named
+# imapio, with its database and mail server running. A superuser can't rename itself, so a second one
+# renames the first and is dropped.
+sim exec -T outside sh -s <<'EOF' || die "could not turn the install into one from before the rename"
+set -e
+cd /opt/eigenpost
+docker compose stop backend >/dev/null 2>&1
+docker compose exec -T postgres psql -q -U eigenpost -d postgres -c 'CREATE ROLE renamer SUPERUSER LOGIN'
+docker compose exec -T postgres psql -q -U renamer -d postgres \
+	-c 'ALTER DATABASE eigenpost RENAME TO imapio' -c 'ALTER ROLE eigenpost RENAME TO imapio'
+docker compose exec -T postgres psql -q -U imapio -d postgres -c 'DROP ROLE renamer'
+docker compose down >/dev/null 2>&1
+sed -i -e 's/^EIGENPOST_/IMAPIO_/' -e '/^POSTGRES_USER=/d' -e '/^POSTGRES_DB=/d' \
+	-e 's|^IMAPIO_DATABASE_URL=postgres://eigenpost:\([^@]*\)@\(.*\)/eigenpost?|IMAPIO_DATABASE_URL=postgres://imapio:\1@\2/imapio?|' .env
+grep -q '^IMAPIO_DATABASE_URL=postgres://imapio:.*/imapio?' .env
+mv config/eigenpost.yaml config/imapio.yaml
+cd /
+mv /opt/eigenpost /opt/imapio
+cd /opt/imapio
+# The old compose file isn't here, so the new one starts the two services that need no webmail
+# settings, under the old project name.
+EIGENPOST_MAIL_HOST=mail.example.org COMPOSE_PROJECT_NAME=imapio POSTGRES_USER=imapio POSTGRES_DB=imapio \
+	docker compose up -d --wait postgres mox >/dev/null 2>&1
+EOF
+pass "outside's install is now one from before the rename, in /opt/imapio, its database and mail server running"
+
 refused outside "admin.example.org is an admin host" --forward admin.example.org=http://127.0.0.1:8888
 refused outside "console.example.org is an admin host" --admin-host console.example.org --redirect console.example.org=https://example.net/
-pass "a site on an admin host refused, given before or with the host"
+sim exec -T outside sh -c '! test -e /opt/eigenpost && grep -q "^IMAPIO_DOMAIN=" /opt/imapio/.env' ||
+	die "a refused re-run touched the install from before the rename"
+pass "a site on an admin host refused, given before or with the host, on an install from before the rename"
 
-log "Running the unattended install again with one more admin host and sites, now with Imapio's mox"
+log "Running the unattended install again with one more admin host and sites, now with Eigenpost's mox, on the install from before the rename"
 install outside 2 192.0.2.10 --admin-host console.example.org \
 	--redirect www.example.org=https://example.net/welcome --redirect old.example.org=https://example.org/
-sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/imapio.yaml' ||
+sim exec -T outside sh -s <<'EOF' || die "the re-run did not take the install from before the rename to the new names, keeping its database and project"
+set -e
+! test -e /opt/eigenpost
+cd /opt/imapio
+grep -qx 'EIGENPOST_DOMAIN=example.org' .env
+grep -qx 'EIGENPOST_BOOTSTRAP_ADMIN_EMAIL=bob@example.org' .env
+! grep -q '^IMAPIO_' .env
+grep -qx 'POSTGRES_USER=imapio' .env
+grep -qx 'POSTGRES_DB=imapio' .env
+grep -qx 'COMPOSE_PROJECT_NAME=imapio' .env
+grep -q '^IMAPIO_DOMAIN=' .env.before-eigenpost
+test -f config/eigenpost.yaml
+! test -e config/imapio.yaml
+[ -z "$(docker ps -q --filter label=com.docker.compose.project=eigenpost)" ]
+[ -n "$(docker ps -q --filter label=com.docker.compose.project=imapio --filter label=com.docker.compose.service=backend)" ]
+docker compose exec -T postgres psql -q -t -A -U imapio -d imapio -c 'SELECT count(*) FROM users' | grep -qx '[1-9][0-9]*'
+EOF
+pass "the re-run without --dir found /opt/imapio, renamed its settings and operator file, and kept its database, the database's user and its compose project"
+sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/eigenpost.yaml' ||
 	die "the upgrade to a mox with ManageSieve did not turn it on"
 sim exec -T outside sh -c 'grep -q "CalDAVHTTPS:" /opt/imapio/mox/config/mox.conf && grep -q "CalDAVHTTP:" /opt/imapio/mox/config/mox.conf' ||
 	die "the upgrade to a mox with calendars did not turn them on"
-sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/imapio.yaml ||
-	die "the new admin host is not in imapio.yaml"
+sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/eigenpost.yaml ||
+	die "the new admin host is not in eigenpost.yaml"
 grep -q '^Password: *unchanged' "$WORK/outside-2.log" || die "adding an admin host changed the password"
 records "$WORK/outside-2.log" >"$WORK/zones/example.org.records"
 write_zone example.org
 await_dns console.example.org 192.0.2.20
 client wait-https https://console.example.org/healthz
-client title https://console.example.org/ "Imapio administration"
-client title https://admin.example.org/ "Imapio administration"
+client title https://console.example.org/ "Eigenpost administration"
+client title https://admin.example.org/ "Eigenpost administration"
 client_at console.example.org login bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "an admin host added on a re-run gets its record, certificate and the admin app; the others stay"
 client_at mail.example.org filters-available "$(client_at mail.example.org login bob@example.org "$BOB_PASSWORD")"
-pass "the re-run with Imapio's mox turned ManageSieve on, and the webmail offers filters and auto-reply"
+pass "the re-run with Eigenpost's mox turned ManageSieve on, and the webmail offers filters and auto-reply"
 client caldav mail.example.org bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "the same re-run turned calendars on: /.well-known/caldav on mail.example.org opens with bob's password"
 await_dns old.example.org 192.0.2.20
@@ -511,7 +558,8 @@ pass "the re-run changed www.example.org's redirect to a page and added old.exam
 
 # --- A server moved in: its webmail and its mail server ----------------------------------------
 
-# The moved server as a production server is before the move: Imapio's webmail on its own, Stalwart
+# The moved server as a production server is before the move, and before the rename to Eigenpost:
+# Imapio's webmail on its own (test/old-webmail, with the old names), Stalwart
 # with two domains, and a proxy holding 80 and 443 in front of another webmail on loopback. The window
 # then follows the production runbook in order: inbound stopped at Stalwart, the proxy stopped, the
 # install with --webmail-from and the sites, the second domain added in the admin app, the mailboxes
@@ -690,7 +738,7 @@ refused moved "the webmail in $OLD is still running" --domain example.net --webm
 old_stack stop backend
 old_fingerprint >"$WORK/old-before.sum"
 refused moved "--admin and --webmail-from don't go together" --domain example.net --webmail-from "$OLD" --admin bob@example.net
-moved sh -c '! test -e /opt/imapio' || die "a refused move wrote files"
+moved sh -c '! test -e /opt/eigenpost' || die "a refused move wrote files"
 install moved 1 192.0.2.10 --domain example.net --webmail-from "$OLD" \
 	--forward snappy.example.net=http://127.0.0.1:8888 --redirect oldmail.example.net=https://mail.example.net/
 ! grep -q 'setup?code=' "$WORK/moved-1.log" || die "the move printed a setup link"
@@ -703,10 +751,10 @@ grep -q 'carried: the servers entry for team.example.net$' "$WORK/moved-1.log" |
 grep -q '^Config: brands copied$' "$WORK/moved-1.log" || die "the brand files were not copied"
 grep -q '^Site: *https://snappy.example.net (forward to http://127.0.0.1:8888/)$' "$WORK/moved-1.log" ||
 	die "the forwarded site is not listed"
-[ "$(moved sh -c "grep -c 'host: \"mail.example.net\", port: 143' /opt/imapio/config/imapio.yaml")" = 2 ] ||
+[ "$(moved sh -c "grep -c 'host: \"mail.example.net\", port: 143' /opt/eigenpost/config/eigenpost.yaml")" = 2 ] ||
 	die "example.net does not go to the install's mail server"
-moved grep -q 'name: "Example Net Mail"' /opt/imapio/config/imapio.yaml || die "example.net's brand was lost"
-moved cmp "$OLD/keys/keyset.json" /opt/imapio/keys/keyset.json || die "the keyset was not carried"
+moved grep -q 'name: "Example Net Mail"' /opt/eigenpost/config/eigenpost.yaml || die "example.net's brand was lost"
+moved cmp "$OLD/keys/keyset.json" /opt/eigenpost/keys/keyset.json || die "the keyset was not carried"
 pass "moved in: database loaded and migrated, keyset and brand files copied, the operator file merged with example.net given to mox, team.example.net's entry carried; the sites listed; no setup link"
 
 log "Window 4: no setup for a moved webmail; checking it over HTTPS (its hosts' records were already there)"
@@ -746,16 +794,16 @@ pass "both domains imported, every message copied; carol's password carried from
 log "team.example.net's carried servers entry still sends its people to Stalwart"
 client_at mail.example.net login-fails erin@team.example.net "$ERIN_NEW_PASSWORD"
 moved sh -s <<'EOF'
-f=/opt/imapio/config/imapio.yaml
+f=/opt/eigenpost/config/eigenpost.yaml
 awk '/^  - domains: \["team\.example\.net"\]$/ { skip = 1; next } skip && /^    / { next } { skip = 0; print }' "$f" >"$f.new"
 cat "$f.new" >"$f"
 rm "$f.new"
 EOF
-! moved grep -q 'domains: \["team.example.net"\]' /opt/imapio/config/imapio.yaml || die "the entry is still there"
-moved sh -c 'cd /opt/imapio && docker compose restart backend' >/dev/null 2>&1
+! moved grep -q 'domains: \["team.example.net"\]' /opt/eigenpost/config/eigenpost.yaml || die "the entry is still there"
+moved sh -c 'cd /opt/eigenpost && docker compose restart backend' >/dev/null 2>&1
 client fetch https://mail.example.net/healthz >/dev/null
 client_at mail.example.net login erin@team.example.net "$ERIN_NEW_PASSWORD" >/dev/null
-pass "erin was refused while the entry pointed at Stalwart; with it taken out of imapio.yaml and the webmail restarted, she signs in through mox"
+pass "erin was refused while the entry pointed at Stalwart; with it taken out of eigenpost.yaml and the webmail restarted, she signs in through mox"
 
 log "Window 7 and 8: the alias made again; carol's filters as the import brought them"
 client_at admin.example.net add-address "$ADMIN_TOKEN" carol@example.net info@example.net
@@ -807,7 +855,7 @@ pass "the window, from stopping inbound to the last check, took $(($(date +%s) -
 
 log "Rollback: the install stopped; Stalwart, the proxy and the old webmail started; the old records back"
 ROLLBACK_START=$(date +%s)
-moved sh -c 'cd /opt/imapio && docker compose down' >/dev/null 2>&1
+moved sh -c 'cd /opt/eigenpost && docker compose down' >/dev/null 2>&1
 moved docker update --restart unless-stopped stalwart proxy >/dev/null
 moved docker start stalwart >/dev/null
 stalwart_up
@@ -829,6 +877,6 @@ pass "after the rollback the proxy serves the site again and carol signs in to t
 log "Searching the logs for the mail server's admin password"
 # grep -c prints the count whatever it finds; its exit status only says whether it was zero.
 leaks=$(sim exec -T server sh -c \
-	"cd /opt/imapio && docker compose logs --no-color >/tmp/logs 2>&1 && echo count=\$(grep -cF \"\$(cat config/mox-admin-password)\" /tmp/logs)")
+	"cd /opt/eigenpost && docker compose logs --no-color >/tmp/logs 2>&1 && echo count=\$(grep -cF \"\$(cat config/mox-admin-password)\" /tmp/logs)")
 [ "$leaks" = count=0 ] || die "the admin password search: $leaks"
 pass "the admin password is in no log line"
