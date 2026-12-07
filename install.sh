@@ -37,10 +37,10 @@
 
 set -eu
 
-# The versions this bundle runs. Changing them here and re-running is the upgrade. mox is upstream's
-# until Eigenpost's build with Sieve is published; a mox that offers ManageSieve gets it enabled, and the
-# webmail's filters and auto-reply with it.
-MOX_IMAGE_PIN=r.xmox.nl/mox:v0.0.15
+# The versions this bundle runs. Changing them here and re-running is the upgrade. mox is Eigenpost's
+# build of v0.0.15, with Sieve, ManageSieve and calendars; a mox that offers ManageSieve gets it enabled,
+# and the webmail's filters and auto-reply with it.
+MOX_IMAGE_PIN=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.1
 # 0.7.0 is the webmail's first release under the name Eigenpost, the first to read EIGENPOST_ names.
 WEBMAIL_IMAGE_PIN=ghcr.io/eigenpost/webmail:0.7.0
 POSTGRES_IMAGE_PIN=postgres:16.6-alpine
