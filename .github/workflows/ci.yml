@@ -1,0 +1,19 @@
+# shellcheck over the install script and the end-to-end test, on every push and pull request; main's
+# protection requires it. The end-to-end test itself (make test) needs about eleven minutes and a Docker
+# network of its own, so it runs before a release, not here.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make lint
