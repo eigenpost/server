@@ -3,7 +3,7 @@
 # test/run.sh drives it; test/work/ holds what it generates and is shared with the containers.
 #
 # 192.0.2.0/24 is the documentation range, so no address here belongs to anyone.
-name: imapio-sim
+name: eigenpost-sim
 
 networks:
   sim:
@@ -63,8 +63,8 @@ services:
     networks:
       sim: {ipv4_address: 192.0.2.20}
 
-  # A server already running Imapio's webmail on its own, with the mailboxes of the other two, which
-  # moves into a new install of example.net with --webmail-from.
+  # A server already running the webmail on its own, from before the rename to Eigenpost, with the
+  # mailboxes of the other two, which moves into a new install of example.net with --webmail-from.
   moved:
     <<: *server
     hostname: moved

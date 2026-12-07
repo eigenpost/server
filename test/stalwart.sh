@@ -1,6 +1,6 @@
 #!/bin/sh
 # The old mail server on the moved server: Stalwart, as a production server runs it before moving to
-# Imapio's install, with its data in volumes so it outlives a restart. Runs inside Stalwart's image.
+# Eigenpost's install, with its data in volumes so it outlives a restart. Runs inside Stalwart's image.
 #
 #   stalwart.sh serve                  set it up on its first start (domains, mailboxes, an alias and
 #                                      the mover account), then run it

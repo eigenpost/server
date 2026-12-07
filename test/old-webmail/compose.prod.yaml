@@ -1,6 +1,9 @@
 # The webmail as it runs on its own before it moves into the install: compose.prod.yaml of the webmail
 # repository, cut to what a move reads and the simulation needs. test/run.sh starts it on the moved
 # server with a .env.prod of its own, as docs/hosting there sets it up.
+#
+# It stands for an install from before the rename to Eigenpost, so it keeps the old names on purpose
+# (IMAPIO_ variables, config/imapio.yaml, /imapio, a release that reads them): the move must read them.
 name: imapio-prod
 
 x-image: &image

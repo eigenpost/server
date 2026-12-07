@@ -1,11 +1,13 @@
-# Imapio's server bundle: mox, the webmail and its database on one machine. install.sh copies this file
+# Eigenpost's server bundle: mox, the webmail and its database on one machine. install.sh copies this file
 # into the install folder and writes .env beside it; run it from there with that .env.
 #
 # Everything uses the host's network. mox needs the machine's real addresses for mail (the address a
 # message comes from decides spam checks and SPF), and on the host's network the webmail and the
 # database can listen on the loopback interface alone, where mox's private side is too. Nothing but mox
 # listens on a public address.
-name: imapio
+# An install made before the rename keeps the project name imapio: install.sh writes
+# COMPOSE_PROJECT_NAME=imapio into its .env, which wins over this name.
+name: eigenpost
 
 # Docker keeps logs forever by default, which fills a small server's disk.
 x-logging: &logging
@@ -17,8 +19,8 @@ x-webmail: &webmail
   image: ${WEBMAIL_IMAGE}
   network_mode: host
   environment: &webmail-env
-    IMAPIO_DATABASE_URL: ${IMAPIO_DATABASE_URL}
-    IMAPIO_MASTER_KEY: ${IMAPIO_MASTER_KEY}
+    EIGENPOST_DATABASE_URL: ${EIGENPOST_DATABASE_URL}
+    EIGENPOST_MASTER_KEY: ${EIGENPOST_MASTER_KEY}
 
 services:
   postgres:
@@ -26,14 +28,15 @@ services:
     image: ${POSTGRES_IMAGE}
     network_mode: host
     command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=5432"]
+    # The database and its user are eigenpost on a new install; one made before the rename keeps imapio.
     environment:
-      POSTGRES_USER: imapio
-      POSTGRES_DB: imapio
+      POSTGRES_USER: ${POSTGRES_USER:-eigenpost}
+      POSTGRES_DB: ${POSTGRES_DB:-eigenpost}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - ./postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "imapio", "-d", "imapio"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${POSTGRES_USER:-eigenpost}", "-d", "${POSTGRES_DB:-eigenpost}"]
       interval: 5s
       retries: 30
     restart: unless-stopped
@@ -70,20 +73,20 @@ services:
     <<: [*logging, *webmail]
     environment:
       <<: *webmail-env
-      IMAPIO_CONFIG: /etc/imapio/imapio.yaml
-      IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
-      IMAPIO_ADDR: 127.0.0.1:8090
-      IMAPIO_COOKIE_SECURE: "true"
+      EIGENPOST_CONFIG: /etc/eigenpost/eigenpost.yaml
+      EIGENPOST_KEYSET_FILE: /etc/eigenpost-keys/keyset.json
+      EIGENPOST_ADDR: 127.0.0.1:8090
+      EIGENPOST_COOKIE_SECURE: "true"
       # Set only by an unattended install; the webmail then skips the browser setup.
-      IMAPIO_BOOTSTRAP_ADMIN_EMAIL: ${IMAPIO_BOOTSTRAP_ADMIN_EMAIL:-}
+      EIGENPOST_BOOTSTRAP_ADMIN_EMAIL: ${EIGENPOST_BOOTSTRAP_ADMIN_EMAIL:-}
     volumes:
-      - ./config:/etc/imapio:ro
+      - ./config:/etc/eigenpost:ro
       # Writable: the admin app rotates the keys.
-      - ./keys:/etc/imapio-keys
+      - ./keys:/etc/eigenpost-keys
     # mox answers its admin interface only to its own name, so the webmail reaches mox by the mail
     # host's name, here on loopback rather than the public address where nothing private listens.
     extra_hosts:
-      - "${IMAPIO_MAIL_HOST}:127.0.0.1"
+      - "${EIGENPOST_MAIL_HOST}:127.0.0.1"
     depends_on:
       migrate: {condition: service_completed_successfully}
       # The webmail reads mox's domains at start; before then their people would go to discovery.
@@ -94,9 +97,9 @@ services:
   keys:
     <<: *webmail
     profiles: [tools]
-    entrypoint: ["/imapio", "keys"]
+    entrypoint: ["/eigenpost", "keys"]
     environment:
       <<: *webmail-env
-      IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
+      EIGENPOST_KEYSET_FILE: /etc/eigenpost-keys/keyset.json
     volumes:
-      - ./keys:/etc/imapio-keys
+      - ./keys:/etc/eigenpost-keys
