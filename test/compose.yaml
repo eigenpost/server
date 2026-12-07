@@ -1,0 +1,86 @@
+# The simulated internet: a DNS server, a certificate authority, three fresh servers and a mail client,
+# alone on a private network. Nothing here reaches the real internet once the images are present.
+# test/run.sh drives it; test/work/ holds what it generates and is shared with the containers.
+#
+# 192.0.2.0/24 is the documentation range, so no address here belongs to anyone.
+name: eigenpost-sim
+
+networks:
+  sim:
+    ipam:
+      config:
+        - subnet: 192.0.2.0/24
+
+x-server: &server
+  # A fresh server with nothing but a container engine, as a host provider hands one over. It runs
+  # install.sh with its own Docker, so the install is tested from nothing, twice.
+  image: docker:27.3.1-dind
+  privileged: true
+  environment:
+    DOCKER_TLS_CERTDIR: ""
+  # The local socket only: without TLS the image would also open the engine on TCP to the network.
+  command: ["--host=unix:///var/run/docker.sock"]
+  volumes:
+    - ..:/src:ro
+    - ./work:/work
+    - ./resolv.conf:/etc/resolv.conf:ro
+
+services:
+  # Holds the zones: run.sh writes the records install.sh prints, and the file plugin reloads them.
+  dns:
+    image: coredns/coredns:1.11.3
+    command: ["-conf", "/zones/Corefile"]
+    volumes:
+      - ./work/zones:/zones:ro
+    networks:
+      sim: {ipv4_address: 192.0.2.53}
+
+  # Let's Encrypt's test CA. It looks names up in the zones above and validates on ports 80 and 443,
+  # as the real one does.
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.6.0
+    command: ["-config", "/etc/pebble/config.json", "-dnsserver", "192.0.2.53:53"]
+    environment:
+      # No random waits or refused nonces: they test ACME clients, not installs.
+      PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "0"
+    volumes:
+      - ./pebble.json:/etc/pebble/config.json:ro
+    networks:
+      sim: {ipv4_address: 192.0.2.40}
+
+  # example.com, the install under test.
+  server:
+    <<: *server
+    hostname: server
+    networks:
+      sim: {ipv4_address: 192.0.2.10}
+
+  # example.org, someone else's mail server: the same install, for mail out and back.
+  outside:
+    <<: *server
+    hostname: outside
+    networks:
+      sim: {ipv4_address: 192.0.2.20}
+
+  # A server already running the webmail on its own, from before the rename to Eigenpost, with the
+  # mailboxes of the other two, which moves into a new install of example.net with --webmail-from.
+  moved:
+    <<: *server
+    hostname: moved
+    networks:
+      sim: {ipv4_address: 192.0.2.30}
+
+  # A person's mail program and browser, out on the network.
+  client:
+    image: python:3.12.7-alpine3.20
+    profiles: [tools]
+    environment:
+      CA_FILE: /work/ca.pem
+      WEBMAIL_HOST: mail.example.com
+    volumes:
+      - ./client.py:/client.py:ro
+      - ./work:/work
+      - ./resolv.conf:/etc/resolv.conf:ro
+    entrypoint: ["python", "/client.py"]
+    networks: [sim]

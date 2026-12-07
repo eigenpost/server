@@ -1,0 +1,56 @@
+# The webmail as it runs on its own before it moves into the install: compose.prod.yaml of the webmail
+# repository, cut to what a move reads and the simulation needs. test/run.sh starts it on the moved
+# server with a .env.prod of its own, as docs/hosting there sets it up.
+#
+# It stands for an install from before the rename to Eigenpost, so it keeps the old names on purpose
+# (IMAPIO_ variables, config/imapio.yaml, /imapio, a release that reads them): the move must read them.
+name: imapio-prod
+
+x-image: &image
+  image: ${IMAPIO_IMAGE}:${IMAPIO_VERSION}
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE}
+    env_file: .env.prod
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      retries: 60
+
+  migrate:
+    <<: *image
+    env_file: .env.prod
+    command: ["migrate"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  backend:
+    <<: *image
+    env_file: .env.prod
+    environment:
+      IMAPIO_ADDR: ":8080"
+      IMAPIO_CONFIG: /etc/imapio/imapio.yaml
+      IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
+    volumes:
+      - ./config:/etc/imapio:ro
+      - ./keys:/etc/imapio-keys
+    ports:
+      - "127.0.0.1:8090:8080"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  keys:
+    profiles: [tools]
+    <<: *image
+    env_file: .env.prod
+    environment:
+      IMAPIO_KEYSET_FILE: /etc/imapio-keys/keyset.json
+    volumes:
+      - ./keys:/etc/imapio-keys
+    entrypoint: ["/imapio", "keys"]
+
+volumes:
+  pgdata:

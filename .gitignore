@@ -1,0 +1,5 @@
+# What test/run.sh generates; it removes it after each run.
+test/work/
+
+# Python byte code left by running test/client.py.
+__pycache__/
