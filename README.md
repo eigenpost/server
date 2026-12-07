@@ -292,9 +292,9 @@ to mox in plain over loopback.
 
 ### mox with Sieve
 
-`MOX_IMAGE_PIN` is upstream mox until Eigenpost's build with Sieve (`ghcr.io/eigenpost/mox`) is published;
-`EIGENPOST_MOX_IMAGE` runs another image. The install asks the image whether it knows a ManageSieve listener
+`MOX_IMAGE_PIN` is Eigenpost's build of mox (`ghcr.io/eigenpost/mox`), published from the fork's
+`v*-eigenpost*` tags; `EIGENPOST_MOX_IMAGE` runs another image, such as upstream's. The install asks the image whether it knows a ManageSieve listener
 (`mox config describe-static`) and only then writes one, since upstream mox refuses a `mox.conf` naming
 it. With it, the webmail's `bundled.sieve` names the loopback listener, and the webmail's filters and
-auto-reply run in mox at delivery. The pinned webmail must know `bundled.sieve` (newer than 0.6.0)
-before the pin moves to a mox with Sieve.
+auto-reply run in mox at delivery. An install made with upstream mox moves to Eigenpost's on its next
+run.

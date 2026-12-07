@@ -38,7 +38,9 @@ MOX_IMAGE=${MOX_IMAGE:-eigenpost-mox:sieve}
 OLD_WEBMAIL_IMAGE=${OLD_WEBMAIL_IMAGE:-ghcr.io/eigenpost/webmail:0.5.0}
 
 pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
-UPSTREAM_MOX_IMAGE=$(pin MOX_IMAGE_PIN)
+# Installs made before the pin moved to Eigenpost's mox ran upstream's; one server starts on it to prove
+# the move.
+UPSTREAM_MOX_IMAGE=r.xmox.nl/mox:v0.0.15
 POSTGRES_IMAGE=$(pin POSTGRES_IMAGE_PIN)
 # The client's image also runs the web site that was on the server before the install.
 SITE_IMAGE=$(sed -n 's/^    image: \(python:.*\)$/\1/p' "$TEST/compose.yaml")
@@ -489,6 +491,9 @@ docker compose exec -T postgres psql -q -U eigenpost -d postgres -c 'CREATE ROLE
 docker compose exec -T postgres psql -q -U renamer -d postgres \
 	-c 'ALTER DATABASE eigenpost RENAME TO imapio' -c 'ALTER ROLE eigenpost RENAME TO imapio'
 docker compose exec -T postgres psql -q -U imapio -d postgres -c 'DROP ROLE renamer'
+# A marker the re-run must keep: nobody has signed in to this webmail, so its users table is empty and
+# proves nothing.
+docker compose exec -T postgres psql -q -U imapio -d imapio -c 'CREATE TABLE sim_before_rename (kept boolean)'
 docker compose down >/dev/null 2>&1
 sed -i -e 's/^EIGENPOST_/IMAPIO_/' -e '/^POSTGRES_USER=/d' -e '/^POSTGRES_DB=/d' \
 	-e 's|^IMAPIO_DATABASE_URL=postgres://eigenpost:\([^@]*\)@\(.*\)/eigenpost?|IMAPIO_DATABASE_URL=postgres://imapio:\1@\2/imapio?|' .env
@@ -528,7 +533,7 @@ test -f config/eigenpost.yaml
 ! test -e config/imapio.yaml
 [ -z "$(docker ps -q --filter label=com.docker.compose.project=eigenpost)" ]
 [ -n "$(docker ps -q --filter label=com.docker.compose.project=imapio --filter label=com.docker.compose.service=backend)" ]
-docker compose exec -T postgres psql -q -t -A -U imapio -d imapio -c 'SELECT count(*) FROM users' | grep -qx '[1-9][0-9]*'
+docker compose exec -T postgres psql -q -t -A -U imapio -d imapio -c "SELECT to_regclass('sim_before_rename') IS NOT NULL" | grep -qx t
 EOF
 pass "the re-run without --dir found /opt/imapio, renamed its settings and operator file, and kept its database, the database's user and its compose project"
 sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/eigenpost.yaml' ||
