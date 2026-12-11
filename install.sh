@@ -38,11 +38,13 @@
 set -eu
 
 # The versions this bundle runs. Changing them here and re-running is the upgrade. mox is Eigenpost's
-# build of v0.0.15, with Sieve, ManageSieve and calendars; a mox that offers ManageSieve gets it enabled,
-# and the webmail's filters and auto-reply with it.
-MOX_IMAGE_PIN=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.1
-# 0.8.0 has Eigenpost's own look; 0.7.0 was the first under the name, the first to read EIGENPOST_ names.
-WEBMAIL_IMAGE_PIN=ghcr.io/eigenpost/webmail:0.8.0
+# build of v0.0.15, with Sieve, ManageSieve, calendars and the identity service; a mox that offers
+# ManageSieve gets it enabled, and the webmail's filters and auto-reply with it, and one that offers the
+# identity service signs the webmail's people in with tokens. The two go together: 0.12 of the webmail
+# is made for this mox.
+MOX_IMAGE_PIN=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.3
+# 0.7.0 was the first under the name Eigenpost, the first to read EIGENPOST_ names.
+WEBMAIL_IMAGE_PIN=ghcr.io/eigenpost/webmail:0.12.1
 POSTGRES_IMAGE_PIN=postgres:16.6-alpine
 
 # mox drops root after binding its ports; this numeric user owns its files. A number, so the host needs
@@ -200,9 +202,27 @@ env_value() {
 	file_value "$1" "$DIR/.env"
 }
 
+# Sets $1 to $2 in the install's .env, under the comment $3 when it is new there. Only the shell's own
+# printf sees the value, so a secret is never in a process's arguments.
+set_env_value() {
+	{
+		grep -v "^$1=" "$DIR/.env" || :
+		if ! grep -q "^$1=" "$DIR/.env"; then printf '\n# %s\n' "$3"; fi
+		printf '%s=%s\n' "$1" "$2"
+	} >"$DIR/.env.new"
+	mv "$DIR/.env.new" "$DIR/.env"
+}
+
 # The administrator is named only by --admin, on a new install; a re-run reads the one named then.
 if [ -n "$ADMIN" ] && [ -f "$DIR/.env" ] && [ -z "$(env_value EIGENPOST_BOOTSTRAP_ADMIN_EMAIL)" ]; then
 	die "--admin names the administrator of a new install; add administrators in the admin app"
+fi
+
+# mox from its 0.0.15-eigenpost.2 on doesn't start with these two settings, which carried passwords over
+# from a server mox replaced. Taking them out locks out whoever never signed in since, so it is the
+# operator's to do, and nothing is changed until then.
+if [ -f "$DIR/mox/config/mox.conf" ] && grep -qE '^(LegacyAuth|AuthPlainOnly):' "$DIR/mox/config/mox.conf"; then
+	die "$DIR/mox/config/mox.conf has LegacyAuth or AuthPlainOnly, which this mox no longer knows; see \"To 0.10 with the bundled mox\" in the webmail's docs/hosting/upgrading.md, take them out, then run this again"
 fi
 
 # --- A webmail moved in ---------------------------------------------------------------------------
@@ -629,6 +649,16 @@ DB_USER=$(env_value POSTGRES_USER)
 DB_USER=${DB_USER:-eigenpost}
 DB_NAME=$(env_value POSTGRES_DB)
 DB_NAME=${DB_NAME:-$DB_USER}
+sql() { compose exec -T postgres psql -q -t -A -U "$DB_USER" -d "$DB_NAME" "$@"; }
+database_up() {
+	compose up -d postgres >/dev/null 2>&1 || return 1
+	tries=0
+	until compose exec -T postgres pg_isready -h 127.0.0.1 -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || return 1
+		sleep 2
+	done
+}
 
 step "Images"
 for image in "$(env_value MOX_IMAGE)" "$(env_value WEBMAIL_IMAGE)" "$(env_value POSTGRES_IMAGE)"; do
@@ -665,13 +695,7 @@ if [ -n "$MOVE_FROM" ]; then
 		say "Database: $OLD_DB_NAME dumped from the webmail's Postgres"
 	fi
 
-	compose up -d postgres >/dev/null 2>&1 || move_failed "the install's database did not start"
-	tries=0
-	until compose exec -T postgres pg_isready -h 127.0.0.1 -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1; do
-		tries=$((tries + 1))
-		[ "$tries" -lt 60 ] || move_failed "the install's database did not start"
-		sleep 2
-	done
+	database_up || move_failed "the install's database did not start"
 	# One transaction: a dump that doesn't load leaves nothing behind. Objects come to the install's own
 	# database user, whatever the webmail's was called.
 	if [ "$(head -c 5 "$DUMP")" = PGDMP ]; then
@@ -688,7 +712,6 @@ if [ -n "$MOVE_FROM" ]; then
 		move_failed "the install's webmail could not bring the database to its version (an older webmail can't take a newer one's database)"
 	say "Database: loaded and brought to the install's version"
 
-	sql() { compose exec -T postgres psql -q -t -A -U "$DB_USER" -d "$DB_NAME" "$@"; }
 	# The old webmail named its administrator in its environment; that person is one here outright.
 	old_admin=$(old_env EIGENPOST_BOOTSTRAP_ADMIN_EMAIL | tr '[:upper:]' '[:lower:]')
 	if [ -n "$old_admin" ]; then
@@ -839,7 +862,7 @@ if [ -f "$MOXCONF/mox.conf" ]; then
 	# A mox that now offers ManageSieve gets it in a mox.conf written before it did: on the public
 	# listener, before its IMAPS, and on the internal one, before its IMAP. mox checks the result.
 	if [ -n "$SIEVE" ] && ! grep -q 'ManageSieve:' "$MOXCONF/mox.conf"; then
-		cp "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-sieve"
+		cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-sieve"
 		while IFS= read -r line; do
 			case $line in
 			"${T}${T}IMAPS:") sieve_listener public ;;
@@ -859,7 +882,7 @@ if [ -f "$MOXCONF/mox.conf" ]; then
 	# Likewise CalDAV, in a mox.conf written before mox offered it: before the public listener's
 	# MTASTSHTTPS and the internal one's AdminHTTP.
 	if [ -n "$CALDAV" ] && ! grep -q 'CalDAVHTTPS:' "$MOXCONF/mox.conf"; then
-		cp "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-caldav"
+		cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-caldav"
 		while IFS= read -r line; do
 			case $line in
 			"${T}${T}MTASTSHTTPS:") caldav_listener public ;;
@@ -1461,6 +1484,15 @@ fi
 # --- Start ----------------------------------------------------------------------------------------
 
 step "Start"
+# The new webmail changes its database for good, and signing in with tokens deletes the stored passwords
+# one by one, so the database as it was before both is kept once.
+if [ -z "$yaml_written" ] && ! grep -q '^  identity:' "$DIR/config/eigenpost.yaml" && ! [ -s "$DIR/webmail.before-identity.dump" ]; then
+	database_up || die "the database did not start; see: $ENGINE compose -f $DIR/compose.yaml logs postgres"
+	compose exec -T postgres pg_dump -U "$DB_USER" -d "$DB_NAME" --format=custom >"$DIR/webmail.before-identity.dump.tmp" </dev/null ||
+		die "could not back up the webmail's database; nothing was upgraded"
+	mv "$DIR/webmail.before-identity.dump.tmp" "$DIR/webmail.before-identity.dump"
+	say "The webmail's database backed up to $DIR/webmail.before-identity.dump"
+fi
 compose up -d --remove-orphans
 
 # $1 what is awaited, then the command that succeeds once it is there. Two minutes at most.
@@ -1476,6 +1508,86 @@ await() {
 }
 await "mox" compose exec -T mox mox config account list
 await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+
+# With mox's identity service the webmail trades a person's password for tokens once and keeps no
+# password. The webmail is its client eigenpost-webmail: mox.conf has a hash of the client's secret, .env
+# the secret. A traded password can't be traded back, and a mox that takes tokens only over TLS would
+# then refuse the webmail, which reaches it in plain on loopback. So the service is turned on at mox
+# first, and the webmail told of it only if mox then offers the tokens' sign-in (XOAUTH2) there. If not,
+# mox.conf goes back as it was and the webmail signs in with passwords: with the service on, mox would
+# ask a second factor of every domain added from then on, which the webmail couldn't give.
+IDENTITY_CLIENT=eigenpost-webmail
+identity_client() {
+	say "${T}${T}$IDENTITY_CLIENT:"
+	say "${T}${T}${T}Name: Eigenpost webmail"
+	say "${T}${T}${T}SecretHash: $identity_hash"
+}
+# Whether every protocol the webmail uses on loopback offers XOAUTH2.
+tokens_offered() {
+	for ask in "143 a1 CAPABILITY" "587 EHLO localhost" "${SIEVE:+4190 CAPABILITY}"; do
+		[ -n "$ask" ] || continue
+		compose exec -T mox sh -c "(sleep 1; printf '${ask#* }\\r\\n'; sleep 1) | nc -w 5 127.0.0.1 ${ask%% *}" </dev/null 2>/dev/null |
+			grep -q XOAUTH2 || return 1
+	done
+}
+restart_mox() {
+	compose restart mox >/dev/null
+	await "mox" compose exec -T mox mox config account list
+}
+yaml=$DIR/config/eigenpost.yaml
+# A run interrupted below left its copy of mox.conf: that is the file as it was.
+[ ! -f "$MOXCONF/mox.conf.identity" ] || mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf"
+bundled=$(sed -n '/^bundled:$/,/^[^ ]/p' "$yaml")
+if printf '%s\n' "$bundled" | grep -q '^  identity:'; then
+	: # On already.
+elif ! moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q '^Identity:'; then
+	: # This mox has no identity service.
+elif grep -q '^Identity:' "$MOXCONF/mox.conf" ||
+	! printf '%s\n' "$bundled" | grep -qxF "  imap:  {host: \"$MAIL_HOST\", port: 143, tls: \"none\"}" ||
+	! printf '%s\n' "$bundled" | grep -qxF "  smtp:  {host: \"$MAIL_HOST\", port: 587, tls: \"none\"}"; then
+	say "The identity service is left as it is: mox.conf or eigenpost.yaml was changed by hand where it goes."
+else
+	made=$(moxrun mox mox config identity client add "$IDENTITY_CLIENT" "Eigenpost webmail")
+	identity_secret=$(printf '%s\n' "$made" | sed -n 's/^[[:space:]]*\(epcs_[A-Za-z0-9_-]*\)$/\1/p')
+	identity_hash=$(printf '%s\n' "$made" | sed -n 's/^[[:space:]]*SecretHash: //p')
+	if [ -z "$identity_secret" ] || [ -z "$identity_hash" ]; then die "mox made no client secret for the webmail"; fi
+	# With its owner: mox reads mox.conf as its own user, and the copy may go back.
+	cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.identity"
+	{
+		say "# The webmail trades a person's password for tokens once and keeps no password."
+		say "Identity:"
+		say "${T}Clients:"
+		identity_client
+	} >>"$MOXCONF/mox.conf"
+	tokens=
+	# A mox that doesn't come back ends only the subshell, so mox.conf still goes back below.
+	if moxrun mox mox config test >/dev/null 2>&1 && (restart_mox) && tokens_offered; then
+		tokens=1
+	fi
+	if [ -n "$tokens" ]; then
+		set_env_value EIGENPOST_IDENTITY_CLIENT_SECRET "$identity_secret" \
+			"The webmail's secret at mox's identity service; mox.conf has its hash."
+		cp -p "$yaml" "$yaml.before-identity"
+		# From here mox.conf stays as it is: the operator file must never name a client mox doesn't know.
+		mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf.before-identity"
+		identity_yaml="  identity: {url: \"http://$MAIL_HOST:1080/identity/\", clientId: \"$IDENTITY_CLIENT\"}"
+		sed -i "/^bundled:\$/,/^[^ ]/ s|^\(  smtp: .*\)\$|\1\n$identity_yaml|" "$yaml"
+		chown 65532:65532 "$yaml"
+		chmod 400 "$yaml"
+		# A new install has nothing to go back to.
+		[ -z "$yaml_written" ] || rm "$MOXCONF/mox.conf.before-identity" "$yaml.before-identity"
+		# Made anew, not restarted: its environment has the secret now.
+		compose up -d --no-deps --force-recreate backend >/dev/null 2>&1
+		await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+		config_changed=
+		say "The webmail signs in to mox with tokens: mox.conf, .env and eigenpost.yaml have its client $IDENTITY_CLIENT"
+	else
+		mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf"
+		restart_mox
+		say "Sign-in stays with passwords: this mox takes no tokens on loopback, where the webmail reaches it."
+	fi
+	unset made identity_secret identity_hash
+fi
 # The webmail reads its operator file at start.
 if [ -n "$config_changed" ]; then
 	compose restart backend >/dev/null

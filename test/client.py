@@ -16,8 +16,13 @@ has no HTTPS of its own.
     client.py redirect URL LOCATION                     require a permanent redirect to LOCATION
     client.py add-mailbox TOKEN ADDRESS PASSWORD        add a mailbox through the admin API
     client.py add-account TOKEN ADDRESS PASSWORD        add a further mailbox to the signed-in person
+    client.py login-cookie EMAIL PASSWORD               sign in and print the session cookie's value
+    client.py renew COOKIE                              require the session to still be signed in, as a
+                                                        browser's is, and print a new access token
     client.py account-opens TOKEN ADDRESS               require the person's mailbox ADDRESS to list its
                                                         folders with its stored password, which stays ok
+    client.py webmail-send TOKEN FROM TO SUBJECT        send through the webmail as the person's mailbox FROM
+                                                        and require the copy in Sent
     client.py brand EMAIL PASSWORD NAME                 sign in and require the session's brand to be NAME,
                                                         with its logo served
     client.py setup-done                                require setup to be over
@@ -68,6 +73,8 @@ port):
     client.py same-filters TOKEN JSON                   require these filter rules (as get-filters prints
                                                         them), their script the active one
     client.py add-domain TOKEN DOMAIN                   add a domain through the admin API
+    client.py second-factor-optional TOKEN DOMAIN       let a domain's people sign in without a second
+                                                        factor, which a domain added now requires
     client.py records TOKEN DOMAIN                      print the domain's DNS records from the admin API
     client.py set-password TOKEN ADDRESS PASSWORD       set a mailbox's password through the admin API
     client.py add-address TOKEN MAILBOX ADDRESS         give a mailbox another address through the admin API
@@ -97,6 +104,7 @@ import urllib.request
 from http.cookiejar import CookieJar
 from email.message import EmailMessage
 from email.parser import BytesHeaderParser
+from email.utils import parseaddr
 
 WAIT_SECONDS = 240
 
@@ -114,11 +122,16 @@ def fail(message):
 _opener = None
 
 
+# The webmail's session cookie, whose name is from before the rename to Eigenpost.
+SESSION_COOKIE = "imapio_session"
+COOKIES = CookieJar()
+
+
 def opener():
     global _opener
     if _opener is None:
         _opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=context()), urllib.request.HTTPCookieProcessor(CookieJar())
+            urllib.request.HTTPSHandler(context=context()), urllib.request.HTTPCookieProcessor(COOKIES)
         )
     return _opener
 
@@ -241,6 +254,30 @@ def cmd_login(args):
     print(body["accessToken"])
 
 
+def cmd_login_cookie(args):
+    email, password = args
+    status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
+    if status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
+        fail(f"login {email}: {status} {body}")
+    for cookie in COOKIES:
+        if cookie.name == SESSION_COOKIE:
+            print(cookie.value)
+            return
+    fail(f"login {email}: no {SESSION_COOKIE} cookie")
+
+
+def cmd_renew(args):
+    # Straight in the header: this client runs anew for every command, so its cookie jar is empty.
+    request = urllib.request.Request(f"https://{os.environ['WEBMAIL_HOST']}/api/v1/auth/session")
+    request.add_header("Cookie", f"{SESSION_COOKIE}={args[0]}")
+    try:
+        with urllib.request.urlopen(request, context=context(), timeout=30) as response:
+            body = json.loads(response.read())
+    except urllib.error.HTTPError as err:
+        fail(f"session: {err.code} {err.read().decode(errors='replace')}")
+    print(body["accessToken"])
+
+
 def cmd_login_refused(args):
     email, password = args
     status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
@@ -303,6 +340,16 @@ def cmd_account_opens(args):
     if status != "ok":
         fail(f"{address}'s credentialStatus: {status}")
     print(f"{address}: folders listed with its stored password; credentialStatus ok")
+
+
+def cmd_webmail_send(args):
+    token, sender, to, subject = args
+    account = account_of(token, sender)
+    body = require(f"send as {sender}", api("POST", f"/api/v1/accounts/{account['id']}/messages", token,
+                                            {"from": sender, "to": [to], "subject": subject, "textBody": subject}), 200)
+    if body.get("accepted") != [to] or body.get("sentCopyError"):
+        fail(f"send as {sender}: {body}")
+    print(f"sent through the webmail as {sender}: {subject}")
 
 
 def cmd_brand(args):
@@ -788,15 +835,20 @@ def cmd_snapshot(args):
                 when = time.mktime(imaplib.Internaldate2tuple(b'INTERNALDATE "' + date.group(1) + b'"'))
                 kept = sorted(f for f in flags.group(1).decode().split() if f.lower() not in MOX_FLAGS)
                 seen[int(line.split()[0])] = [kept, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))]
-            _, parts = imap.fetch("1:*", "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            _, parts = imap.fetch("1:*", "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM AUTO-SUBMITTED)])")
             messages = []
             for part in parts:
                 if not isinstance(part, tuple):
                     continue
                 num = int(part[0].split()[0])
                 header = BytesHeaderParser().parsebytes(part[1])
+                # mox's own security alerts (a changed password, a new sign-in), which no one moved.
+                sender = parseaddr(str(header.get("From", "")))[0]
+                if sender == "Eigenpost" and header.get("Auto-Submitted") == "auto-generated":
+                    continue
                 messages.append([str(header.get("Message-ID", "")).strip()] + seen[num])
-            out[use or ("INBOX" if name.upper() == "INBOX" else name)] = sorted(messages)
+            if messages:
+                out[use or ("INBOX" if name.upper() == "INBOX" else name)] = sorted(messages)
     print(json.dumps(out, indent=1, sort_keys=True))
 
 
@@ -892,6 +944,13 @@ def cmd_add_domain(args):
     print(f"domain added: {body['domain']}")
 
 
+def cmd_second_factor_optional(args):
+    token, domain = args
+    require(f"second factor of {domain}",
+            api("PUT", f"/api/v1/admin/domains/{domain}/second-factor", token, {"required": False}), 204)
+    print(f"{domain}: second factor optional")
+
+
 def cmd_records(args):
     token, domain = args
     body = require(f"records of {domain}", api("GET", f"/api/v1/admin/domains/{domain}/records", token), 200)
@@ -965,7 +1024,10 @@ COMMANDS = {
     "add-mailbox": cmd_add_mailbox,
     "mailboxes": cmd_mailboxes,
     "add-account": cmd_add_account,
+    "login-cookie": cmd_login_cookie,
+    "renew": cmd_renew,
     "account-opens": cmd_account_opens,
+    "webmail-send": cmd_webmail_send,
     "brand": cmd_brand,
     "setup-done": cmd_setup_done,
     "setup-refused": cmd_setup_refused,
@@ -993,6 +1055,7 @@ COMMANDS = {
     "get-filters": cmd_get_filters,
     "same-filters": cmd_same_filters,
     "add-domain": cmd_add_domain,
+    "second-factor-optional": cmd_second_factor_optional,
     "records": cmd_records,
     "set-password": cmd_set_password,
     "add-address": cmd_add_address,
