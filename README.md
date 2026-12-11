@@ -150,8 +150,9 @@ Going back is that copy in the folder's place and the release you came from; mai
 only in the newer folder.
 
 - **People stay signed in.** The webmail becomes a client of mox's identity service and trades each stored
-  password for tokens at its next use, then deletes it. The install turns that on only if mox takes tokens
-  on loopback (see [below](#the-webmail-signs-in-with-tokens)); otherwise it says so and everyone signs in
+  password for tokens at its next use, then deletes it. The install turns that on after checking that
+  mox takes tokens on loopback, as the pinned one does (see [below](#the-webmail-signs-in-with-tokens));
+  with a mox that doesn't, it says so and everyone signs in
   with passwords as before. It keeps the database as it was in `webmail.before-identity.dump`, and the files it edits beside them as
   `*.before-identity`.
 - **Mail apps keep their passwords,** except one set to CRAM-MD5, which is gone: set it to the normal
@@ -282,8 +283,10 @@ secret's hash and `.env` the secret, `EIGENPOST_IDENTITY_CLIENT_SECRET`. The web
 password for tokens once and keeps no password. Passkeys need the client's `Origins` in `mox.conf` too,
 which the install doesn't set.
 
-A traded password can't be traded back, and the webmail reaches mox in plain on loopback, where a mox
-that takes tokens over TLS only would refuse them: everyone would be locked out of the webmail. So the
+The webmail reaches mox in plain on loopback. The pinned mox takes tokens there, from the machine itself
+only: the listener must allow passwords without TLS and both ends of the connection be loopback.
+Connections from other machines need TLS. Another mox may take tokens over TLS only, 0.0.15-eigenpost.2
+among them, and a traded password can't be traded back: everyone would be locked out of the webmail. So the
 install turns the service on at mox, asks mox on each of the webmail's ports whether it offers the tokens'
 sign-in (`XOAUTH2`), and tells the webmail of it only if all of them do. If not, `mox.conf` goes back as it
 was and the webmail signs in with passwords. The service can't be left on at mox alone, since mox then

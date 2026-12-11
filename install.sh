@@ -42,9 +42,9 @@ set -eu
 # ManageSieve gets it enabled, and the webmail's filters and auto-reply with it, and one that offers the
 # identity service signs the webmail's people in with tokens. The two go together: 0.12 of the webmail
 # is made for this mox.
-MOX_IMAGE_PIN=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.2
+MOX_IMAGE_PIN=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.3
 # 0.7.0 was the first under the name Eigenpost, the first to read EIGENPOST_ names.
-WEBMAIL_IMAGE_PIN=ghcr.io/eigenpost/webmail:0.12.0
+WEBMAIL_IMAGE_PIN=ghcr.io/eigenpost/webmail:0.12.1
 POSTGRES_IMAGE_PIN=postgres:16.6-alpine
 
 # mox drops root after binding its ports; this numeric user owns its files. A number, so the host needs
