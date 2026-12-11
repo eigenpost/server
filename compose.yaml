@@ -79,6 +79,8 @@ services:
       EIGENPOST_COOKIE_SECURE: "true"
       # Set only by an unattended install; the webmail then skips the browser setup.
       EIGENPOST_BOOTSTRAP_ADMIN_EMAIL: ${EIGENPOST_BOOTSTRAP_ADMIN_EMAIL:-}
+      # Trades people's passwords for tokens at mox's identity service; empty with a mox without one.
+      EIGENPOST_IDENTITY_CLIENT_SECRET: ${EIGENPOST_IDENTITY_CLIENT_SECRET:-}
     volumes:
       - ./config:/etc/eigenpost:ro
       # Writable: the admin app rotates the keys.

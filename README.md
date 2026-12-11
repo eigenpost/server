@@ -131,9 +131,40 @@ Stated plainly:
 
 Run `install.sh` again from a newer release. It asks nothing, pulls the versions that release pins and
 restarts; every file it generated before stays as it is (`sites.conf` changes only when sites are given), except that a mox that now offers ManageSieve
-gets it turned on in `mox.conf` and the webmail's `bundled` block. It prints the records again, the admin app's
+or the identity service gets it turned on in `mox.conf` and the webmail's `bundled` block. It prints the records again, the admin app's
 addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
 on a re-run adds a host to those already there.
+
+### To 0.12
+
+0.12 of the webmail and the mox it comes with change their databases for good, so keep a copy of the whole
+folder first, with everything stopped:
+
+```sh
+docker compose -f /opt/eigenpost/compose.yaml down
+cp -a /opt/eigenpost /opt/eigenpost.before-0.12
+sh install.sh
+```
+
+Going back is that copy in the folder's place and the release you came from; mail that came in since is
+only in the newer folder.
+
+- **People stay signed in.** The webmail becomes a client of mox's identity service and trades each stored
+  password for tokens at its next use, then deletes it. The install turns that on only if mox takes tokens
+  on loopback (see [below](#the-webmail-signs-in-with-tokens)); otherwise it says so and everyone signs in
+  with passwords as before. It keeps the database as it was in `webmail.before-identity.dump`, and the files it edits beside them as
+  `*.before-identity`.
+- **Mail apps keep their passwords,** except one set to CRAM-MD5, which is gone: set it to the normal
+  password over TLS.
+- **With tokens on, a domain added from now on requires a second factor,** and its people's mail apps an app password. The
+  domain's **Access** page in the admin app makes it optional. Domains already there change nothing. One added
+  while tokens are off is marked the same way, and asks for it from the day they are turned on.
+- **An install whose `mox.conf` has `LegacyAuth` or `AuthPlainOnly`** is refused until they are taken out, since
+  this mox doesn't start with them.
+- **Afterwards,** open a domain in the admin app, then **System addresses**, and choose **Set up on all
+  domains**.
+
+### From before the rename
 
 An install made before the rename to Eigenpost (in `/opt/imapio`, its `.env` with `IMAPIO_` names) is
 upgraded the same way; a re-run without `--dir` finds it there. The re-run renames its settings to
@@ -158,11 +189,13 @@ saves filters and an auto-reply through the webmail's API and checks that a filt
 outside lands in its folder, never in the inbox and with no new-mail event for it (the webmail's live
 events, which drive its notifications), that a forward reaches the outside mailbox with its DKIM
 signature valid, and that the auto-reply reaches it once for two messages, re-runs the install and
-checks nothing was lost and no code is printed, turns the unattended one into an install from before
-the rename (in `/opt/imapio`, with the old names and its database named `imapio`), re-runs it without
-`--dir` to add an admin host and move it from upstream mox to Eigenpost's, which turns ManageSieve on,
-checks that it now has the new names and kept its folder, database and compose project, then tears it
-all down. Along the
+checks nothing was lost and no code is printed, moves the unattended one from upstream mox to the
+previous release's webmail and mox, which turns ManageSieve on, signs its administrator in to that webmail,
+turns that into an install from before the rename (in `/opt/imapio`, with the old names and its database
+named `imapio`), re-runs it without `--dir` to add an admin host and take it to the versions under test,
+checks that it now has the new names, kept its folder, database and compose project, and that its person
+is still signed in, with tokens now (`TOKENS= make test` for a mox that takes none on loopback: with the
+stored password still), then tears it all down. Along the
 way it checks the other web sites: the server under test runs a small web server on its loopback (port
 8888) standing in for a webmail that was there before, installed with `--forward
 webmail.example.net=http://127.0.0.1:8888` and `--redirect www.example.com=https://example.org/`; the
@@ -235,11 +268,30 @@ has neither in use.
 
 mox has two listeners. `public`, on the server's addresses: SMTP 25, submission 465, IMAPS 993,
 ManageSieve 4190 with STARTTLS, and the web on 80 and 443. `internal`, on `127.0.0.1` only: plain IMAP
-143, submission 587 and ManageSieve 4190 for the webmail, and the admin and account interfaces on 1080. The admin interface is never on a public address. mox
+143, submission 587 and ManageSieve 4190 for the webmail, and the admin and account interfaces and the
+identity service on 1080. The admin interface is never on a public address. mox
 answers its admin interface only to its own host name, `localhost` or an address, so the webmail's
 container maps the mail host's name to `127.0.0.1` (`extra_hosts`) and reaches mox as
 `http://<mail host>:1080/admin/`. Plain IMAP and submission never leave the machine, and they work
 before the first certificate arrives.
+
+### The webmail signs in with tokens
+
+With a mox that has the identity service, the webmail is its client `eigenpost-webmail`: `mox.conf` has the
+secret's hash and `.env` the secret, `EIGENPOST_IDENTITY_CLIENT_SECRET`. The webmail trades a person's
+password for tokens once and keeps no password. Passkeys need the client's `Origins` in `mox.conf` too,
+which the install doesn't set.
+
+A traded password can't be traded back, and the webmail reaches mox in plain on loopback, where a mox
+that takes tokens over TLS only would refuse them: everyone would be locked out of the webmail. So the
+install turns the service on at mox, asks mox on each of the webmail's ports whether it offers the tokens'
+sign-in (`XOAUTH2`), and tells the webmail of it only if all of them do. If not, `mox.conf` goes back as it
+was and the webmail signs in with passwords. The service can't be left on at mox alone, since mox then
+requires a second factor of every domain added, which the webmail couldn't ask for.
+
+TLS on `internal` is no way around that: mox keeps the names it may get certificates for per ACME account,
+each listener using it sets them anew, and `internal` would leave the mail host as the only one. Admin
+hosts, sites, `mta-sts` and `autoconfig` would get no certificate.
 
 ### mox configured from templates, not `quickstart`
 
@@ -278,6 +330,8 @@ the admin app can rotate them. `docker compose run --rm keys …` keeps working.
 Only the image lines of `.env` (the versions are the bundle's) and `compose.yaml` (the bundle's own
 file), and, when `--admin-host` names a new host, the admin hosts in `.env`, `admin.hosts` in
 `config/eigenpost.yaml` and a new handler in mox's `domains.conf`; the webmail then restarts to read it.
+A mox that newly offers ManageSieve, calendars or the identity service gets them in `mox.conf`, `.env` and
+`config/eigenpost.yaml`, once.
 Every other file is written only when it is missing: `.env`'s secrets, mox's configuration and
 keys, the webmail's operator file. A marker keeps an unattended install's first mailbox password from
 being set twice. Admin hosts set in the admin app live in mox's `domains.conf` and the webmail's
