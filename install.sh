@@ -839,7 +839,7 @@ if [ -f "$MOXCONF/mox.conf" ]; then
 	# A mox that now offers ManageSieve gets it in a mox.conf written before it did: on the public
 	# listener, before its IMAPS, and on the internal one, before its IMAP. mox checks the result.
 	if [ -n "$SIEVE" ] && ! grep -q 'ManageSieve:' "$MOXCONF/mox.conf"; then
-		cp "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-sieve"
+		cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-sieve"
 		while IFS= read -r line; do
 			case $line in
 			"${T}${T}IMAPS:") sieve_listener public ;;
@@ -859,7 +859,7 @@ if [ -f "$MOXCONF/mox.conf" ]; then
 	# Likewise CalDAV, in a mox.conf written before mox offered it: before the public listener's
 	# MTASTSHTTPS and the internal one's AdminHTTP.
 	if [ -n "$CALDAV" ] && ! grep -q 'CalDAVHTTPS:' "$MOXCONF/mox.conf"; then
-		cp "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-caldav"
+		cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-caldav"
 		while IFS= read -r line; do
 			case $line in
 			"${T}${T}MTASTSHTTPS:") caldav_listener public ;;
