@@ -7,9 +7,11 @@
 # from outside, web sites that were on the server before keep working through mox (a forward to a
 # service on the server's loopback and redirects), and a second run of the install upgrades without
 # losing anything. The other server
-# installs unattended, with --admin, first with upstream mox; it is then turned into an install made
-# before the rename to Eigenpost (in /opt/imapio, with the old names), and its re-run, with Eigenpost's
-# mox, turns ManageSieve on and takes it to the new names. A third server is a production server before
+# installs unattended, with --admin, first with upstream mox, then the previous release's webmail and mox,
+# which turns ManageSieve on; it is then turned into an install made before the rename to Eigenpost (in
+# /opt/imapio, with the old names), and its re-run, with the webmail and mox under test, takes it to the
+# new names and signs its people in with tokens, nobody having to sign in again (or, with TOKENS set to
+# nothing for a mox that takes tokens over TLS only, leaves their passwords alone). A third server is a production server before
 # its move, from before the rename: Imapio's webmail on
 # its own (the previous release, with its Postgres, keys and an operator file with a brand), signed in to
 # the other two's mailboxes and to its own Stalwart's, which serves two domains, and a proxy holding 80
@@ -41,6 +43,12 @@ pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
 # Installs made before the pin moved to Eigenpost's mox ran upstream's; one server starts on it to prove
 # the move.
 UPSTREAM_MOX_IMAGE=r.xmox.nl/mox:v0.0.15
+# What the release before this one pinned, which the upgrade starts from.
+PREVIOUS_MOX_IMAGE=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.1
+PREVIOUS_WEBMAIL_IMAGE=ghcr.io/eigenpost/webmail:0.8.0
+# Set to nothing for a mox that takes the webmail's sign-in tokens over TLS only: the install must then
+# leave its identity service off, everywhere, and people sign in with passwords.
+TOKENS=${TOKENS-1}
 POSTGRES_IMAGE=$(pin POSTGRES_IMAGE_PIN)
 # The client's image also runs the web site that was on the server before the install.
 SITE_IMAGE=$(sed -n 's/^    image: \(python:.*\)$/\1/p' "$TEST/compose.yaml")
@@ -132,7 +140,7 @@ docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 ||
 	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../webmail"
 docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
 	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../mox"
-for image in "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE" "$STALWART_IMAGE" "$PROXY_IMAGE"; do
+for image in "$UPSTREAM_MOX_IMAGE" "$PREVIOUS_MOX_IMAGE" "$PREVIOUS_WEBMAIL_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE" "$STALWART_IMAGE" "$PROXY_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
 docker image inspect "$OLD_WEBMAIL_IMAGE" >/dev/null 2>&1 || docker pull "$OLD_WEBMAIL_IMAGE" ||
@@ -203,6 +211,10 @@ log "Loading the images into the servers (they have no internet)"
 docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$UPSTREAM_MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$SITE_IMAGE"
 for box in server outside moved; do sim exec -T "$box" docker load -i /work/images.tar; done
 rm -f "$WORK/images.tar"
+# The previous release, which only the outside server starts from.
+docker save -o "$WORK/previous.tar" "$PREVIOUS_MOX_IMAGE" "$PREVIOUS_WEBMAIL_IMAGE"
+sim exec -T outside docker load -i /work/previous.tar
+rm -f "$WORK/previous.tar"
 # The moved server's old software: its mail server, its proxy and its webmail.
 docker save -o "$WORK/old-server.tar" "$STALWART_IMAGE" "$PROXY_IMAGE" "$OLD_WEBMAIL_IMAGE"
 sim exec -T moved docker load -i /work/old-server.tar
@@ -230,7 +242,7 @@ pass "test CA trusted"
 # --- 1. Install from nothing ----------------------------------------------------------------------
 
 # Runs install.sh on server $1, with the remaining arguments, and keeps its output in work/$1-$2.log.
-# It runs the mox image in $INSTALL_MOX_IMAGE, Eigenpost's unless set.
+# It runs the images in $INSTALL_MOX_IMAGE and $INSTALL_WEBMAIL_IMAGE, the ones under test unless set.
 install() {
 	box=$1
 	run=$2
@@ -240,7 +252,7 @@ install() {
 	sim exec -T \
 		-e EIGENPOST_ACME_DIRECTORY=https://pebble:14000/dir \
 		-e EIGENPOST_EXTRA_CA=/work/ca.pem \
-		-e EIGENPOST_WEBMAIL_IMAGE="$WEBMAIL_IMAGE" \
+		-e EIGENPOST_WEBMAIL_IMAGE="${INSTALL_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE}" \
 		-e EIGENPOST_MOX_IMAGE="${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" \
 		-e EIGENPOST_PORT25_CHECK="$port25" \
 		"$box" sh /src/install.sh --yes "$@" >"$WORK/$box-$run.log" 2>&1 || status=$?
@@ -261,6 +273,28 @@ refused() {
 		die "install.sh on $box refused $*, but not saying: $want"
 	}
 }
+# Requires the install in folder $2 of server $1, mail host $3, to have the webmail as a client of mox's
+# identity service and the webmail to say so, or, without TOKENS, no trace of it.
+check_identity() {
+	if [ -n "$TOKENS" ]; then
+		sim exec -T "$1" sh -s "$2" "$3" <<'EOF' || die "$1's webmail does not sign in with tokens"
+set -e
+cd "$1"
+grep -q '^EIGENPOST_IDENTITY_CLIENT_SECRET=epcs_' .env
+[ "$(grep -c '^Identity:$' mox/config/mox.conf)" = 1 ]
+[ "$(grep -c '^		eigenpost-webmail:$' mox/config/mox.conf)" = 1 ]
+[ "$(grep -cxF "  identity: {url: \"http://$2:1080/identity/\", clientId: \"eigenpost-webmail\"}" config/eigenpost.yaml)" = 1 ]
+docker compose logs backend 2>&1 | grep -q 'mailboxes on the bundled server sign in with tokens'
+EOF
+	else
+		sim exec -T "$1" sh -s "$2" <<'EOF' || die "$1 has the identity service on with a mox that takes no tokens on loopback"
+set -e
+cd "$1"
+for f in .env mox/config/mox.conf config/eigenpost.yaml; do ! grep -qi identity "$f" || exit 1; done
+! test -e mox/config/mox.conf.identity
+EOF
+	fi
+}
 records() { sed -n '/^BEGIN DNS RECORDS$/,/^END DNS RECORDS$/p' "$1" | sed '1d;$d'; }
 # The server's printed records split by zone: the admin hosts on example.net go to theirs.
 set_server_records() {
@@ -278,10 +312,12 @@ add_record() {
 }
 
 log "Installing example.org on the outside server, unattended, with upstream mox"
-INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org \
+INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org \
 	--redirect www.example.org=https://example.net/
 sim exec -T outside sh -c '! grep -q ManageSieve: /opt/eigenpost/mox/config/mox.conf && ! grep -q "^  sieve:" /opt/eigenpost/config/eigenpost.yaml' ||
 	die "ManageSieve configured for a mox without it"
+sim exec -T outside sh -c 'cd /opt/eigenpost && ! grep -q "^Identity:" mox/config/mox.conf && ! grep -q "^  identity:" config/eigenpost.yaml && ! grep -q "^EIGENPOST_IDENTITY_CLIENT_SECRET=" .env' ||
+	die "the identity service configured for a mox without it"
 grep -q 'Outbound port 25: BLOCKED' "$WORK/outside-1.log" || die "a closed port 25 was not reported"
 BOB_PASSWORD=$(password "$WORK/outside-1.log")
 [ -n "$BOB_PASSWORD" ] || die "no one-time password printed for --admin"
@@ -311,7 +347,10 @@ grep -q '^Site: *https://webmail.example.net (forward to http://127.0.0.1:8888/)
 	die "the forwarded site is not listed"
 sim exec -T server grep -qx 'redirect www.example.com https://example.org/' /opt/eigenpost/sites.conf ||
 	die "the redirect is not in sites.conf"
-pass "server installed from its domain and two sites; port 25 and reverse DNS reported; setup link printed"
+check_identity server /opt/eigenpost mail.example.com
+sim exec -T server sh -c 'cd /opt/eigenpost && ! test -e webmail.before-identity.dump && ! test -e mox/config/mox.conf.before-identity' ||
+	die "a new install left copies of what was before it"
+pass "server installed from its domain and two sites; port 25 and reverse DNS reported; setup link printed; mox's identity service $([ -n "$TOKENS" ] && echo on || echo 'left off')"
 
 # --- 2. The printed records, and certificates -----------------------------------------------------
 
@@ -391,6 +430,9 @@ ALICE_PASSWORD=sim-$(date +%s)-alice
 client_at admin.example.com add-mailbox "$TOKEN" alice@example.com "$ALICE_PASSWORD"
 client_at admin.example.com mailboxes "$TOKEN" example.com | grep -qx alice@example.com || die "alice is not listed"
 pass "administrator signed in on admin.example.com; alice@example.com added through the admin API there"
+[ "$(sim exec -T server sh -c "cd /opt/eigenpost && docker compose exec -T postgres psql -t -A -U eigenpost -d eigenpost -c \"SELECT DISTINCT sign_in_kind, imap_tls_mode, imap_secret_encrypted IS NULL FROM mail_accounts\"")" = "${TOKENS:+eigenpost|none|t}$([ -n "$TOKENS" ] || echo 'password|none|f')" ] ||
+	die "the new install's mailboxes do not sign in as they should"
+pass "the administrator's mailbox signs in with ${TOKENS:+tokens; the webmail keeps no password}$([ -n "$TOKENS" ] || echo 'its stored password')"
 
 log "Signing in as alice on the admin hosts and on the webmail"
 client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
@@ -478,6 +520,19 @@ client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
 client site https://webmail.example.net/ "existing site"
 pass "after the upgrade: administrator still administrator, alice and her mail still there, the site still forwarded"
 
+log "The outside server's install with the previous release's webmail and mox"
+INSTALL_MOX_IMAGE=$PREVIOUS_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside previous 192.0.2.10
+sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/eigenpost/mox/config/mox.conf && grep -q "^  sieve:.*none" /opt/eigenpost/config/eigenpost.yaml' ||
+	die "the move to a mox with ManageSieve did not turn it on"
+sim exec -T outside sh -c '! grep -q "^Identity:" /opt/eigenpost/mox/config/mox.conf' ||
+	die "the identity service configured for a mox without it"
+client wait-https https://mail.example.org/healthz
+# Bob signs in to the webmail now and not again: the upgrade must keep him signed in.
+BOB_COOKIE=$(client_at mail.example.org login-cookie bob@example.org "$BOB_PASSWORD")
+BOB_TOKEN=$(client_at mail.example.org renew "$BOB_COOKIE")
+client_at mail.example.org account-opens "$BOB_TOKEN" bob@example.org
+pass "the previous release's mox turned ManageSieve on; bob is signed in to its webmail, which stores his password"
+
 log "Turning the outside server's install into one made before the rename to Eigenpost"
 # As install.sh wrote it then: in /opt/imapio, IMAPIO_ names in .env with no POSTGRES_USER or
 # POSTGRES_DB, config/imapio.yaml, and its database, the database's user and its compose project named
@@ -491,8 +546,7 @@ docker compose exec -T postgres psql -q -U eigenpost -d postgres -c 'CREATE ROLE
 docker compose exec -T postgres psql -q -U renamer -d postgres \
 	-c 'ALTER DATABASE eigenpost RENAME TO imapio' -c 'ALTER ROLE eigenpost RENAME TO imapio'
 docker compose exec -T postgres psql -q -U imapio -d postgres -c 'DROP ROLE renamer'
-# A marker the re-run must keep: nobody has signed in to this webmail, so its users table is empty and
-# proves nothing.
+# A marker the re-run must keep.
 docker compose exec -T postgres psql -q -U imapio -d imapio -c 'CREATE TABLE sim_before_rename (kept boolean)'
 docker compose down >/dev/null 2>&1
 sed -i -e 's/^EIGENPOST_/IMAPIO_/' -e '/^POSTGRES_USER=/d' -e '/^POSTGRES_DB=/d' \
@@ -511,11 +565,15 @@ pass "outside's install is now one from before the rename, in /opt/imapio, its d
 
 refused outside "admin.example.org is an admin host" --forward admin.example.org=http://127.0.0.1:8888
 refused outside "console.example.org is an admin host" --admin-host console.example.org --redirect console.example.org=https://example.net/
+sim exec -T outside sh -c "echo 'AuthPlainOnly: true' >>/opt/imapio/mox/config/mox.conf"
+refused outside "mox.conf has LegacyAuth or AuthPlainOnly"
+sim exec -T outside sed -i '/^AuthPlainOnly:/d' /opt/imapio/mox/config/mox.conf
+pass "an install whose mox.conf has a setting the new mox doesn't start with refused"
 sim exec -T outside sh -c '! test -e /opt/eigenpost && grep -q "^IMAPIO_DOMAIN=" /opt/imapio/.env' ||
 	die "a refused re-run touched the install from before the rename"
 pass "a site on an admin host refused, given before or with the host, on an install from before the rename"
 
-log "Running the unattended install again with one more admin host and sites, now with Eigenpost's mox, on the install from before the rename"
+log "Running the unattended install again with one more admin host and sites, now with the webmail and mox under test, on the install from before the rename"
 install outside 2 192.0.2.10 --admin-host console.example.org \
 	--redirect www.example.org=https://example.net/welcome --redirect old.example.org=https://example.org/
 sim exec -T outside sh -s <<'EOF' || die "the re-run did not take the install from before the rename to the new names, keeping its database and project"
@@ -537,9 +595,25 @@ docker compose exec -T postgres psql -q -t -A -U imapio -d imapio -c "SELECT to_
 EOF
 pass "the re-run without --dir found /opt/imapio, renamed its settings and operator file, and kept its database, the database's user and its compose project"
 sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/imapio/mox/config/mox.conf && grep -q "^  sieve:" /opt/imapio/config/eigenpost.yaml' ||
-	die "the upgrade to a mox with ManageSieve did not turn it on"
+	die "the upgrade lost ManageSieve"
 sim exec -T outside sh -c 'grep -q "CalDAVHTTPS:" /opt/imapio/mox/config/mox.conf && grep -q "CalDAVHTTP:" /opt/imapio/mox/config/mox.conf' ||
-	die "the upgrade to a mox with calendars did not turn them on"
+	die "the upgrade lost the calendars"
+check_identity outside /opt/imapio mail.example.org
+# As bob's browser does: with the session cookie he has, for an access token of the new webmail's.
+BOB_TOKEN=$(client_at mail.example.org renew "$BOB_COOKIE")
+sim exec -T outside sh -c 'cd /opt/imapio && test -s webmail.before-identity.dump' ||
+	die "the upgrade kept no copy of the webmail's database"
+[ -z "$TOKENS" ] || sim exec -T outside sh -c 'cd /opt/imapio && test -s mox/config/mox.conf.before-identity && test -s config/eigenpost.yaml.before-identity' ||
+	die "the upgrade kept no copy of the files it edited"
+client_at mail.example.org account-opens "$BOB_TOKEN" bob@example.org
+client_at mail.example.org filters-available "$BOB_TOKEN"
+client_at mail.example.org webmail-send "$BOB_TOKEN" bob@example.org alice@example.com "sim token $STAMP"
+client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "sim token $STAMP" example.org
+sim exec -T outside sh -c "cd /opt/imapio && docker compose exec -T postgres psql -t -A -U imapio -d imapio -c 'SELECT sign_in_kind, imap_secret_encrypted IS NULL, smtp_secret_encrypted IS NULL FROM mail_accounts'" |
+	grep -qx "${TOKENS:+eigenpost|t|t}$([ -n "$TOKENS" ] || echo 'password|f|f')" || die "bob's stored password was not handled as it should"
+client send mail.example.org bob@example.org "$BOB_PASSWORD" bob@example.org "sim app $STAMP"
+client expect mail.example.org bob@example.org "$BOB_PASSWORD" "sim app $STAMP"
+pass "after the upgrade from the previous release bob is still signed in and reads, sends and filters mail through the webmail; his mail program's password still works; his stored password was ${TOKENS:+traded for tokens}$([ -n "$TOKENS" ] || echo kept)"
 sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/eigenpost.yaml ||
 	die "the new admin host is not in eigenpost.yaml"
 grep -q '^Password: *unchanged' "$WORK/outside-2.log" || die "adding an admin host changed the password"
@@ -560,6 +634,16 @@ client redirect https://www.example.org/anything https://example.net/welcome
 client redirect "https://old.example.org/a/b?c=1" "https://example.org/a/b?c=1"
 [ "$(sim exec -T outside grep -c '^redirect ' /opt/imapio/sites.conf)" = 2 ] || die "sites.conf does not hold both redirects"
 pass "the re-run changed www.example.org's redirect to a page and added old.example.org's; both have certificates"
+
+log "Running the upgraded install once more"
+outside_fingerprint() { sim exec -T outside sh -c "cd /opt/imapio && sha256sum $GENERATED webmail.before-identity.dump"; }
+outside_fingerprint >"$WORK/outside-before.sum"
+install outside 3 192.0.2.10
+outside_fingerprint >"$WORK/outside-after.sum"
+diff "$WORK/outside-before.sum" "$WORK/outside-after.sum" || die "running the upgraded install again rewrote its files"
+BOB_TOKEN=$(client_at mail.example.org renew "$BOB_COOKIE")
+client_at mail.example.org account-opens "$BOB_TOKEN" bob@example.org
+pass "running the upgraded install again changed none of its files, and bob is still signed in"
 
 # --- A server moved in: its webmail and its mail server ----------------------------------------
 
@@ -777,7 +861,10 @@ pass "the old webmail's files and database are as they were"
 
 log "Window 5: team.example.net added in the admin app"
 client_at admin.example.net add-domain "$ADMIN_TOKEN" team.example.net
-pass "team.example.net added through the admin API; nothing published yet"
+# A domain added now requires a second factor of its people. Moved people have none yet and their mail
+# programs sign in with the password, so the operator lets it be optional.
+client_at admin.example.net second-factor-optional "$ADMIN_TOKEN" team.example.net
+pass "team.example.net added through the admin API, its second factor made optional; nothing published yet"
 
 log "Window 6: importing both domains from Stalwart's loopback IMAP and ManageSieve, as each mailbox through the mover account"
 # On the same machine the source's ManageSieve is named: its usual 4190 is now mox's.
@@ -879,9 +966,11 @@ pass "after the rollback the proxy serves the site again and carol signs in to t
 
 # --- The admin secret never shows -----------------------------------------------------------------
 
-log "Searching the logs for the mail server's admin password"
+log "Searching the logs and the install's output for the mail server's admin password and the webmail's secret there"
 # grep -c prints the count whatever it finds; its exit status only says whether it was zero.
 leaks=$(sim exec -T server sh -c \
-	"cd /opt/eigenpost && docker compose logs --no-color >/tmp/logs 2>&1 && echo count=\$(grep -cF \"\$(cat config/mox-admin-password)\" /tmp/logs)")
-[ "$leaks" = count=0 ] || die "the admin password search: $leaks"
-pass "the admin password is in no log line"
+	"cd /opt/eigenpost && docker compose logs --no-color >/tmp/logs 2>&1 && cat /work/server-*.log >>/tmp/logs &&
+		echo count=\$(grep -cF -e \"\$(cat config/mox-admin-password)\" -e epcs_ /tmp/logs)")
+[ "$leaks" = count=0 ] || die "the secrets search: $leaks"
+! grep -q epcs_ "$WORK"/*.log || die "an install printed the webmail's secret"
+pass "neither secret is in a log line or the install's output"
