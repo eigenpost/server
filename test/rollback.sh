@@ -53,12 +53,15 @@ EOF
 SCHEMA_BEFORE=$(server_sql 'SELECT version, dirty FROM schema_migrations')
 fingerprint >"$WORK/before-failed.sum"
 failed_status=0
+# The webmail exits at once, so its wait need not last the two minutes an operator gets: 30 seconds is
+# still several times what mox, which this upgrade doesn't change, takes to answer.
 sim exec -T \
 	-e EIGENPOST_ACME_DIRECTORY=https://pebble:14000/dir \
 	-e EIGENPOST_EXTRA_CA=/work/ca.pem \
 	-e EIGENPOST_WEBMAIL_IMAGE=eigenpost-webmail:broken \
 	-e EIGENPOST_MOX_IMAGE="$MOX_IMAGE" \
 	-e EIGENPOST_PORT25_CHECK="$OUTSIDE_IP" \
+	-e EIGENPOST_START_TIMEOUT=30 \
 	server sh /src/install.sh --yes >"$WORK/server-failed.log" 2>&1 || failed_status=$?
 cat "$WORK/server-failed.log"
 [ "$failed_status" -ne 0 ] || die "the upgrade to a webmail that never starts reported success"
@@ -95,6 +98,8 @@ for s in 20000101T000000Z 20000102T000000Z; do
 	grep -qx "Snapshot /opt/eigenpost/backups/$s removed: the last 3 are kept" "$WORK/server-next.log" || die "the snapshot $s was not removed"
 done
 [ "$(sim exec -T server sh -c 'ls -d /opt/eigenpost/backups/2*Z | wc -l')" = 3 ] || die "not 3 snapshots kept"
+# The outside server's re-runs (run.sh) restart its mox; they finish before it sends mail again.
+await_jobs
 # What happens after the upgrade, which the rollback can't keep: a message, and a change to the database.
 client send mail.example.org bob@example.org "$BOB_PASSWORD" alice@example.com "sim after upgrade $ROLLBACK_STAMP"
 client expect mail.example.com alice@example.com "$ALICE_PASSWORD" "sim after upgrade $ROLLBACK_STAMP"

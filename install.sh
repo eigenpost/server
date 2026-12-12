@@ -28,6 +28,8 @@
 #   EIGENPOST_WEBMAIL_IMAGE    the webmail image to run instead of the pinned one
 #   EIGENPOST_MOX_IMAGE        the mox image to run instead of the pinned one
 #   EIGENPOST_PORT25_CHECK     host[:port] the outbound port 25 check connects to
+#   EIGENPOST_START_TIMEOUT    seconds the install waits for mox and the webmail to answer (default 120),
+#                              so a test of a webmail that never starts fails in seconds
 
 set -eu
 
@@ -38,6 +40,13 @@ MOX_UID=50025
 ACME_DIRECTORY=${EIGENPOST_ACME_DIRECTORY:-https://acme-v02.api.letsencrypt.org/directory}
 EXTRA_CA=${EIGENPOST_EXTRA_CA:-}
 PORT25_CHECK=${EIGENPOST_PORT25_CHECK:-gmail-smtp-in.l.google.com}
+START_TIMEOUT=${EIGENPOST_START_TIMEOUT:-120}
+case $START_TIMEOUT in
+'' | *[!0-9]*)
+	printf 'install: EIGENPOST_START_TIMEOUT must be a number of seconds\n' >&2
+	exit 2
+	;;
+esac
 
 DOMAIN=
 MAIL_HOST=
@@ -1380,7 +1389,7 @@ await() {
 	tries=0
 	until "$@" >/dev/null 2>&1; do
 		tries=$((tries + 1))
-		[ "$tries" -lt 60 ] || die "$what did not start; see: $ENGINE compose -f $DIR/compose.yaml logs"
+		[ "$tries" -lt $((START_TIMEOUT / 2)) ] || die "$what did not start; see: $ENGINE compose -f $DIR/compose.yaml logs"
 		sleep 2
 	done
 }
