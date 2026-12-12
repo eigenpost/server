@@ -1,0 +1,57 @@
+# An installer release, from a version tag such as v1.2.3 pushed on a commit of main. Operators install and
+# upgrade from the latest release, never from main, so a broken main reaches no one. The tag's commit has
+# already passed the install test on main (e2e.yml, which main's protection requires); this checks the
+# scripts once more and publishes the release, its notes naming the images it installs.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: make lint
+
+  release:
+    needs: lint
+    runs-on: ubuntu-latest
+    permissions:
+      # To create the release; nothing else here writes.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, to tell whether the tag is on main.
+          fetch-depth: 0
+      # A tag on a branch's commit would hand operators something the install test never ran.
+      - name: The tag is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Notes naming the pinned images
+        run: |
+          {
+            echo "Installs or upgrades to these images, as pinned in \`images/Dockerfile\`:"
+            echo
+            sed -n 's/^FROM \([^ ]*\) AS \(.*\)$/\2 \1/p' images/Dockerfile |
+              while read -r name image; do printf -- "- %s: \`%s\`\n" "$name" "$image"; done
+            echo
+            echo "Download \`eigenpost-server.tar.gz\` below, unpack it and run \`sh install.sh\` in the"
+            echo "\`eigenpost-server\` folder, as root; see the README's Install and Upgrade sections."
+          } >"$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      # The same files as the source archive, under a name that stays the same from release to release,
+      # so the latest one has a stable address.
+      - name: Archive
+        run: git archive --format=tar.gz --prefix=eigenpost-server/ -o "$RUNNER_TEMP/eigenpost-server.tar.gz" "$GITHUB_SHA"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/eigenpost-server.tar.gz" \
+            --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes

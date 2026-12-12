@@ -1,0 +1,22 @@
+# Dependabot opens a pull request when a newer image than images/Dockerfile pins is published, and the
+# end-to-end test (e2e.yml) runs the install with it before it can merge. The workflows' actions are
+# pinned to commits and kept current the same way.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /images
+    schedule:
+      interval: daily
+    ignore:
+      # A new major version of Postgres can't open the old one's data; that move needs its own upgrade
+      # path, not a pin bump.
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]
+    commit-message:
+      prefix: feat(install)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
