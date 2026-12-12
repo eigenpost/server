@@ -153,6 +153,21 @@ or the identity service gets it turned on in `mox.conf` and the webmail's `bundl
 addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
 on a re-run adds a host to those already there.
 
+**Going back.** Before it changes anything, a re-run saves a snapshot in `backups/<UTC time>/` in the
+install folder: `.env`, `compose.yaml`, `sites.conf`, `config/`, `keys/` and mox's `config/`, the image
+each service ran, a dump of the webmail's database and a backup of mox's data made by `mox backup` while
+mox runs, then checked with `mox verifydata` (messages are hard links, so it costs little space). It
+stops first when the disk can't hold it, and keeps the last three. If the upgrade then fails, or mox
+and the webmail don't answer within two minutes, it puts the snapshot back by itself: the files and
+images always, the database (and `keys/`) when the webmail's schema changed, mox's data when another mox
+ran on it; it says so, and why.
+
+An upgrade that looked fine but wasn't goes back with `sh install.sh --rollback` (`--yes` to skip the
+question): it stops everything, puts back the last snapshot entirely and starts the versions it ran. Mail
+that came in and changes made since the snapshot are **not** in the server it puts back. Nothing is
+deleted: what it replaced is in `backups/replaced-<UTC time>/`, and the database as
+`<name>_before_rollback_<time>`, until you remove them. IMAP clients fetch their mailboxes anew.
+
 ### To 0.12
 
 0.12 of the webmail and the mox it comes with change their databases for good, so keep a copy of the whole

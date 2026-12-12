@@ -554,6 +554,10 @@ client_at admin.example.com login-refused alice@example.com "$ALICE_PASSWORD"
 client site https://webmail.example.net/ "existing site"
 pass "after the upgrade: administrator still administrator, alice and her mail still there, the site still forwarded"
 
+# Going back from an upgrade: a failed one undoes itself, and --rollback.
+# shellcheck source=test/rollback.sh
+. "$TEST/rollback.sh"
+
 log "The outside server's install with the previous release's webmail and mox"
 INSTALL_MOX_IMAGE=$PREVIOUS_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside previous "$SIM_NET.10"
 sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/eigenpost/mox/config/mox.conf && grep -q "^  sieve:.*none" /opt/eigenpost/config/eigenpost.yaml' ||

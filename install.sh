@@ -56,6 +56,8 @@ DIR=
 IPS=
 PUBLIC_IP=
 ASSUME_YES=
+ROLLBACK=
+FAILED_BECAUSE=
 # The webmail moved in, and a dump of its database to load instead of dumping it here.
 MOVE_FROM=
 MOVE_DUMP=
@@ -65,6 +67,7 @@ T=$(printf '\t')
 say() { printf '%s\n' "$*"; }
 step() { printf '\n==> %s\n' "$*"; }
 die() {
+	FAILED_BECAUSE=$*
 	printf 'install: %s\n' "$*" >&2
 	exit 1
 }
@@ -76,6 +79,7 @@ Usage: install.sh [--domain example.com] [--mail-host mail.example.com] [--dir /
                   [--admin alice@example.com] [--admin-host admin.example.com]...
                   [--forward host=http://127.0.0.1:PORT]... [--redirect host=https://other.example/]...
                   [--webmail-from /opt/webmail [--webmail-dump FILE]]
+       install.sh --rollback [--dir /opt/eigenpost] [--yes]
 
   --domain      the first mail domain
   --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
@@ -113,6 +117,14 @@ Moving a webmail already on this server into a new install (not with --admin):
                   from its running Postgres container; stop the rest of it first. The folder is only read
   --webmail-dump  a dump of that database (pg_dump --format=custom) to load instead, when its Postgres
                   is stopped
+
+A re-run upgrades. Before it changes anything it saves a snapshot in backups/ in the install folder
+(settings and files, image versions, the database, mox's mail data; the last 3 are kept), and a
+failed upgrade puts it back by itself.
+
+  --rollback    put the last snapshot back after an upgrade that went wrong later: image versions,
+                settings and files, database and mail data. Mail and changes since then are not in
+                the server it puts back; what it replaces is kept. Asks first, unless --yes
 EOF
 }
 
@@ -140,6 +152,7 @@ while [ $# -gt 0 ]; do
 	--ip) IPS=$(printf '%s' "${2:-}" | tr ',' ' '); shift 2 ;;
 	--public-ip) PUBLIC_IP=${2:-}; shift 2 ;;
 	--yes | -y) ASSUME_YES=1; shift ;;
+	--rollback) ROLLBACK=1; shift ;;
 	-h | --help) usage; exit 0 ;;
 	*) usage >&2; die "unknown option: $1" ;;
 	esac
@@ -156,6 +169,8 @@ if [ -z "$DIR" ]; then
 		DIR=/opt/imapio
 	fi
 fi
+# Absolute, as compose records the folder it ran from, by which the install's containers are found.
+if [ -d "$DIR" ]; then DIR=$(cd "$DIR" && pwd); fi
 
 SRC=$(cd "$(dirname "$0")" && pwd)
 [ -f "$SRC/compose.yaml" ] || die "compose.yaml must sit beside install.sh"
@@ -217,6 +232,405 @@ set_env_value() {
 	} >"$DIR/.env.new"
 	mv "$DIR/.env.new" "$DIR/.env"
 }
+
+# --- Snapshots: what an upgrade can go back to ---------------------------------------------------
+
+# Before an upgrade changes anything it saves, in backups/<UTC time>/: the install's own files
+# (files/, mox's configuration as files/mox-config), the image each service ran (images), the webmail's
+# database (webmail.dump) and its schema version (schema), and mox's data as mox itself backs it up while
+# it runs, then verified (mox/data). A snapshot is whole once it has its "complete" file.
+BACKUPS=$DIR/backups
+SNAPSHOTS_KEPT=3
+SNAPSHOT_FILES='.env compose.yaml sites.conf config keys'
+SNAP=
+# Set once the snapshot is made: a failure from then on undoes the upgrade.
+ARMED=
+# Set once the new versions may have started, and once the webmail began trading passwords for tokens.
+STARTED=
+TOKENS_TURNED_ON=
+# Where a restore puts what it replaces, and the name the replaced database keeps.
+REPLACED=
+ASIDE_DB=
+PG=
+
+now_stamp() { date -u +%Y%m%dT%H%M%SZ; }
+
+# The running container of the install's service $1. Found by the folder compose ran from, so an
+# install started under another project name is found too.
+running() {
+	c=$("$ENGINE" ps -q --filter "label=com.docker.compose.project.working_dir=$DIR" \
+		--filter "label=com.docker.compose.service=$1" | head -n 1)
+	[ -n "$c" ] || c=$(compose ps -q "$1" 2>/dev/null | head -n 1)
+	printf '%s' "$c"
+}
+
+# Starts the database when it isn't running and waits, two minutes at most, until it answers; PG is its
+# container then.
+postgres_ready() {
+	PG=$(running postgres)
+	[ -n "$PG" ] || compose up -d --no-deps postgres >/dev/null || return 1
+	tries=0
+	while :; do
+		PG=$(running postgres)
+		if [ -n "$PG" ] && "$ENGINE" exec "$PG" pg_isready -q -h 127.0.0.1 >/dev/null 2>&1; then
+			return 0
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || return 1
+		sleep 2
+	done
+}
+# A setting of the database container's environment: its user and database are named there.
+pg_env() { "$ENGINE" exec "$PG" printenv "$1"; }
+# psql on the database $1 with the SQL on stdin, as the database's user.
+pg_sql() {
+	"$ENGINE" exec -i "$PG" psql -v ON_ERROR_STOP=1 -q -t -A -U "$(pg_env POSTGRES_USER)" -d "$1"
+}
+# The webmail's schema version as its migrate keeps it ("27|f": version, dirty), or "unknown".
+schema_version() {
+	if db=$(pg_env POSTGRES_DB) && v=$(echo 'SELECT version, dirty FROM schema_migrations;' | pg_sql "$db") && [ -n "$v" ]; then
+		printf '%s\n' "$v"
+	else
+		echo unknown
+	fi
+}
+
+# Kilobytes free where $1 is.
+free_kb() { df -Pk "$1" | awk 'NR == 2 { print $4 }'; }
+# Kilobytes the files under the folders given take, mail messages left out: a snapshot links those
+# rather than copying them.
+copied_kb() { find "$@" -type f ! -path '*/msg/*' -exec du -k {} + | awk '{ s += $1 } END { print s + 0 }'; }
+
+# Copies mox's data folder $1 to $2, which must not exist. mox never changes a message file once
+# written, so both copies share them; every other file is copied, so mox's writes reach one copy only.
+copy_mox_data() {
+	if ! cp -al "$1" "$2"; then
+		say "Linking the message files failed (another file system?); copying them instead"
+		rm -rf "$2"
+		cp -a "$1" "$2"
+		return
+	fi
+	# Listed first: the copies made below must not be listed themselves.
+	list=$(find "$2" -type f ! -path '*/msg/*') || return 1
+	printf '%s\n' "$list" | while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		cp -p "$f" "$f.copy" || exit 1
+		mv "$f.copy" "$f" || exit 1
+	done
+}
+
+# The snapshots, oldest first; a whole one has its "complete" file.
+snapshots() {
+	for d in "$BACKUPS"/[0-9]*/; do
+		if [ -f "${d}complete" ]; then printf '%s\n' "${d%/}"; fi
+	done
+}
+# An image ref the snapshot $1 recorded for $2 (MOX_IMAGE, WEBMAIL_IMAGE, POSTGRES_IMAGE); $3 = 3 for
+# its image ID.
+snapshot_image() { awk -v k="$2" -v f="${3:-2}" '$1 == k { print $f }' "$1/images"; }
+
+snapshot_failed() {
+	rm -rf "$SNAP" "$DIR/mox/data/tmp/eigenpost-snapshot-$stamp"
+	die "could not make the snapshot an upgrade makes first: $1. Nothing was changed"
+}
+
+# Saves what the upgrade is about to change. Stops the install when that can't be done.
+snapshot() {
+	step "Snapshot"
+	# It holds the settings' secrets and the database: for root alone.
+	umask 077
+	stamp=$(now_stamp)
+	SNAP=$BACKUPS/$stamp
+	[ ! -e "$SNAP" ] || die "$SNAP is there already; run this again"
+	# Room for the database's files, mox's except its messages, and the install's files, with 256 MB to
+	# spare: an estimate, on the large side, since the dump is smaller than the database.
+	need=$(copied_kb "$DIR/postgres" "$DIR/mox/data" "$DIR/mox/config" "$DIR/config" "$DIR/keys")
+	mkdir -p "$BACKUPS"
+	if [ "$(stat -c %d "$DIR/mox/data")" != "$(stat -c %d "$BACKUPS")" ]; then
+		# The messages can't be linked across file systems, so they are copied too.
+		need=$((need + $(du -sk "$DIR/mox/data" | cut -f 1)))
+	fi
+	need=$((need + 262144))
+	free=$(free_kb "$BACKUPS")
+	[ "$free" -ge "$need" ] ||
+		die "not enough free disk space for the snapshot an upgrade makes before it changes anything: about $((need / 1024)) MB needed in $BACKUPS, $((free / 1024)) MB free. Make room (earlier snapshots are in $BACKUPS) and run this again. Nothing was changed"
+
+	mkdir -p "$SNAP/files"
+	for f in $SNAPSHOT_FILES; do
+		[ -e "$DIR/$f" ] || continue
+		cp -a "$DIR/$f" "$SNAP/files/$f" || snapshot_failed "copying $DIR/$f"
+	done
+	cp -a "$DIR/mox/config" "$SNAP/files/mox-config" || snapshot_failed "copying $DIR/mox/config"
+
+	for key in MOX_IMAGE WEBMAIL_IMAGE POSTGRES_IMAGE; do
+		ref=$(env_value "$key")
+		[ -n "$ref" ] || continue
+		id=$("$ENGINE" image inspect --format '{{.Id}}' "$ref") || snapshot_failed "the image $ref, which runs now, is not on this server"
+		printf '%s %s %s\n' "$key" "$ref" "$id"
+	done >"$SNAP/images"
+
+	postgres_ready || snapshot_failed "the database did not answer"
+	"$ENGINE" exec "$PG" pg_dump -U "$(pg_env POSTGRES_USER)" -d "$(pg_env POSTGRES_DB)" --format=custom \
+		>"$SNAP/webmail.dump" </dev/null || snapshot_failed "dumping the webmail's database"
+	[ "$(head -c 5 "$SNAP/webmail.dump")" = PGDMP ] || snapshot_failed "the database dump is not one"
+	schema_version >"$SNAP/schema"
+	say "Database: dumped, schema version $(cat "$SNAP/schema")"
+
+	# mox's own backup is consistent while it runs; copying its files then would not be. It writes where
+	# mox can, in its data folder, where the messages are linked; from there it moves into the snapshot.
+	mox=$(running mox)
+	if [ -n "$mox" ]; then
+		"$ENGINE" exec "$mox" mox backup "/mox/data/tmp/eigenpost-snapshot-$stamp" </dev/null ||
+			snapshot_failed "mox's backup of its data"
+		mv "$DIR/mox/data/tmp/eigenpost-snapshot-$stamp" "$SNAP/mox" || snapshot_failed "moving mox's backup"
+	else
+		# A stopped mox: its files are as consistent as they get.
+		mkdir "$SNAP/mox"
+		copy_mox_data "$DIR/mox/data" "$SNAP/mox/data" || snapshot_failed "copying mox's data"
+	fi
+	"$ENGINE" run --rm --network none -v "$SNAP/mox/data:/snapshot" "$(env_value MOX_IMAGE)" \
+		mox verifydata /snapshot </dev/null || snapshot_failed "mox's check of its backup found errors (above)"
+	say "Mail: backed up by mox and verified"
+
+	date -u >"$SNAP/complete"
+	say "Snapshot: $SNAP"
+
+	# The last few are kept; one left unfinished by an interrupted run is never used, so it goes too.
+	for d in "$BACKUPS"/[0-9]*/; do
+		[ -d "$d" ] || continue
+		if ! [ -f "${d}complete" ]; then
+			rm -rf "${d%/}"
+			say "Unfinished snapshot ${d%/} removed"
+		fi
+	done
+	count=$(snapshots | wc -l)
+	if [ "$count" -gt "$SNAPSHOTS_KEPT" ]; then
+		snapshots | head -n $((count - SNAPSHOTS_KEPT)) | while IFS= read -r d; do
+			rm -rf "$d"
+			say "Snapshot $d removed: the last $SNAPSHOTS_KEPT are kept"
+		done
+	fi
+}
+
+# --- Putting a snapshot back ---------------------------------------------------------------------
+
+# Each step returns 1 when it fails; restore_failed then says what is where.
+
+# Stops every container of the install, whatever project it runs under.
+stop_install() {
+	ids=$("$ENGINE" ps -q --filter "label=com.docker.compose.project.working_dir=$DIR")
+	if [ -n "$ids" ]; then printf '%s\n' "$ids" | xargs "$ENGINE" stop >/dev/null || return 1; fi
+	compose stop >/dev/null 2>&1 || return 1
+}
+# The install's files from snapshot $1, keys/ too with $2 = keys (the keys go with the database). What
+# they replace goes to $REPLACED.
+put_back_files() {
+	mkdir -p "$REPLACED" || return 1
+	for f in $SNAPSHOT_FILES; do
+		[ "$f" != keys ] || [ "${2:-}" = keys ] || continue
+		if [ -e "$DIR/$f" ]; then mv "$DIR/$f" "$REPLACED/$f" || return 1; fi
+		if [ -e "$1/files/$f" ]; then cp -a "$1/files/$f" "$DIR/$f" || return 1; fi
+	done
+}
+put_back_mox_config() {
+	mkdir -p "$REPLACED/mox" || return 1
+	mv "$DIR/mox/config" "$REPLACED/mox/config" || return 1
+	cp -a "$1/files/mox-config" "$DIR/mox/config"
+}
+# mox's data, with mox stopped. Each account's mailboxes then get a new UID validity: mail that came
+# after the snapshot is gone, and IMAP clients, the webmail's among them, would otherwise take new
+# messages for the ones they remember under the same numbers.
+put_back_mail() {
+	owner=$(stat -c %u:%g "$DIR/mox/data") || return 1
+	mkdir -p "$REPLACED/mox" || return 1
+	mv "$DIR/mox/data" "$REPLACED/mox/data" || return 1
+	copy_mox_data "$1/mox/data" "$DIR/mox/data" || return 1
+	# The backup's mark of the mox that made it; in a live data folder mox's next backup trips over it.
+	rm -f "$DIR/mox/data/moxversion"
+	for a in "$DIR"/mox/data/accounts/*/; do
+		[ -d "$a" ] || continue
+		account=$(basename "$a")
+		compose run --rm --no-deps -T mox mox bumpuidvalidity "$account" </dev/null >/dev/null ||
+			say "Could not renew the UID validity of $account; its mail apps may show stale messages until they are set up again"
+	done
+	chown -R "$owner" "$DIR/mox/data"
+}
+# Each image the snapshot $1 ran, under the name it ran by.
+put_back_images() {
+	while read -r key ref id; do
+		[ -n "$id" ] || continue
+		if [ "$("$ENGINE" image inspect --format '{{.Id}}' "$ref" 2>/dev/null)" = "$id" ]; then
+			continue
+		elif "$ENGINE" image inspect "$id" >/dev/null 2>&1; then
+			"$ENGINE" tag "$id" "$ref" || return 1
+		else
+			say "$ref ($key) is no longer on this server; pulling it"
+			"$ENGINE" pull "$ref" || return 1
+		fi
+	done <"$1/images"
+}
+# The webmail's database from snapshot $1, into a database of the same name. The one it replaces is
+# kept under another name, ASIDE_DB.
+put_back_database() {
+	postgres_ready || return 1
+	db=$(pg_env POSTGRES_DB) && user=$(pg_env POSTGRES_USER) || return 1
+	case $db$user in
+	"" | *[!A-Za-z0-9_]*) say "The database's name or user is not a plain name: $db, $user"; return 1 ;;
+	esac
+	ASIDE_DB=${db}_before_rollback_$(date -u +%Y%m%d%H%M%S)
+	printf '%s\n' \
+		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$db' AND pid <> pg_backend_pid();" \
+		"ALTER DATABASE \"$db\" RENAME TO \"$ASIDE_DB\";" \
+		"CREATE DATABASE \"$db\" OWNER \"$user\";" | pg_sql postgres >/dev/null || return 1
+	if "$ENGINE" exec -i "$PG" pg_restore -U "$user" -d "$db" --no-owner --no-acl --exit-on-error \
+		--single-transaction <"$1/webmail.dump"; then
+		return 0
+	fi
+	# The new database is empty after a failed single transaction; the old one takes its name again.
+	printf '%s\n' "DROP DATABASE \"$db\";" "ALTER DATABASE \"$ASIDE_DB\" RENAME TO \"$db\";" | pg_sql postgres >/dev/null ||
+		say "The database as it was is still named $ASIDE_DB"
+	return 1
+}
+# Starts the install from its files and waits, two minutes for each, until mox and the webmail answer.
+start_install() {
+	compose up -d --remove-orphans || return 1
+	tries=0
+	until compose exec -T mox mox config account list >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || return 1
+		sleep 2
+	done
+	tries=0
+	until compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 60 ] || return 1
+		sleep 2
+	done
+}
+restore_failed() {
+	say "" >&2
+	say "install: putting the snapshot back stopped at: $1." >&2
+	say "  The snapshot is whole in $SNAP; what was replaced so far is in $REPLACED." >&2
+	[ -z "$ASIDE_DB" ] || say "  The database as it was before is named $ASIDE_DB." >&2
+	say "  Nothing was deleted. Fix the cause (see the output above and: $ENGINE compose -f $DIR/compose.yaml logs)," >&2
+	say "  then run: sh install.sh --rollback --dir $DIR" >&2
+	say "  By hand: stop everything; put the snapshot's files/ back in $DIR, files/mox-config as mox/config" >&2
+	say "  and mox/data as mox/data; load webmail.dump into an empty database with pg_restore; start again." >&2
+	exit 1
+}
+# The versions snapshot $1 ran, for the reports.
+snapshot_versions() {
+	printf 'webmail %s, mox %s' "$(snapshot_image "$1" WEBMAIL_IMAGE)" "$(snapshot_image "$1" MOX_IMAGE)"
+}
+
+# A failed upgrade puts back what it changed. Files always; the database (and the keys with it) when a
+# migration ran or the webmail began trading passwords for tokens; mox's data when a different mox ran
+# on it. Then the old versions start.
+undo_upgrade() {
+	step "Undoing the upgrade"
+	reason=${FAILED_BECAUSE:-a step stopped with status $1; its output is above}
+	say "The upgrade failed: $reason"
+	REPLACED=$BACKUPS/replaced-$(now_stamp)
+	if [ -z "$STARTED" ]; then
+		# Nothing new has run: only files changed, and mox reloads its own when they change back.
+		put_back_files "$SNAP" || restore_failed "putting the install's files back"
+		if ! diff -r "$SNAP/files/mox-config" "$DIR/mox/config" >/dev/null 2>&1; then
+			put_back_mox_config "$SNAP" || restore_failed "putting mox's configuration back"
+			compose restart mox >/dev/null || restore_failed "restarting mox"
+		fi
+		say "The upgrade was undone, before anything was restarted: its files are as they were, and the"
+		say "server runs what it ran ($(snapshot_versions "$SNAP"))."
+		say "Files it replaced are in $REPLACED."
+		return
+	fi
+	migrated=
+	mail=
+	PG=$(running postgres)
+	schema=unknown
+	[ -z "$PG" ] || schema=$(schema_version)
+	if [ -n "$TOKENS_TURNED_ON" ] || [ "$schema" = unknown ] || [ "$schema" != "$(cat "$SNAP/schema")" ]; then
+		migrated=1
+	fi
+	new_mox=$("$ENGINE" image inspect --format '{{.Id}}' "$(env_value MOX_IMAGE)" 2>/dev/null || echo unknown)
+	[ "$new_mox" = "$(snapshot_image "$SNAP" MOX_IMAGE 3)" ] || mail=1
+
+	stop_install || restore_failed "stopping the install"
+	put_back_files "$SNAP" "${migrated:+keys}" || restore_failed "putting the install's files back"
+	put_back_images "$SNAP" || restore_failed "putting the images back"
+	put_back_mox_config "$SNAP" || restore_failed "putting mox's configuration back"
+	if [ -n "$mail" ]; then put_back_mail "$SNAP" || restore_failed "putting mox's data back"; fi
+	if [ -n "$migrated" ]; then put_back_database "$SNAP" || restore_failed "putting the database back"; fi
+	start_install || restore_failed "starting the previous versions (they did not answer within two minutes)"
+	say "The upgrade was undone: the server runs what it ran before ($(snapshot_versions "$SNAP")),"
+	say "with its files${migrated:+, database}${mail:+, mail data} as they were at ${SNAP##*/}."
+	say "What it replaced is in $REPLACED."
+	if [ -n "$migrated" ]; then
+		say "The database put back because the upgrade had changed it; the changed one is kept as $ASIDE_DB."
+	fi
+	if [ -n "$mail" ]; then
+		say "mox's data put back because the new mox had run on it; mail that came in meanwhile is only in"
+		say "$REPLACED/mox/data."
+	fi
+}
+on_exit() {
+	status=$?
+	if [ -z "$ARMED" ] || [ "$status" -eq 0 ]; then return 0; fi
+	ARMED=
+	trap - EXIT
+	set +e
+	undo_upgrade "$status"
+	exit 1
+}
+
+# install.sh --rollback: the last snapshot back, everything in it.
+rollback() {
+	[ -f "$DIR/.env" ] || die "no install in $DIR; pass --dir"
+	SNAP=$(snapshots | tail -n 1)
+	[ -n "$SNAP" ] || die "no snapshot in $BACKUPS; an upgrade makes one before it changes anything"
+	say "Snapshot:  $SNAP"
+	say "Then:      $(snapshot_versions "$SNAP")"
+	say "Now:       webmail $(env_value WEBMAIL_IMAGE), mox $(env_value MOX_IMAGE)"
+	say "It puts back the image versions, settings and files, the webmail's database and mox's mail data as"
+	say "they were then. Mail that came in and changes made since are not in the server it puts back; what it"
+	say "replaces is kept beside it."
+	# Room for the database again and mox's files except the messages, which are linked: an estimate.
+	need=$(($(copied_kb "$SNAP/mox/data" "$SNAP/files") + 4 * $(du -k "$SNAP/webmail.dump" | cut -f 1) + 262144))
+	free=$(free_kb "$BACKUPS")
+	[ "$free" -ge "$need" ] ||
+		die "not enough free disk space to put the snapshot back: about $((need / 1024)) MB needed, $((free / 1024)) MB free. Nothing was changed"
+	if [ -z "$ASSUME_YES" ]; then
+		[ -t 0 ] || die "--rollback asks before it changes anything; pass --yes to go ahead without asking"
+		printf 'Type yes to go back to it: ' >&2
+		read -r answer
+		[ "$answer" = yes ] || die "nothing was changed"
+	fi
+	step "Rolling back to ${SNAP##*/}"
+	umask 077
+	REPLACED=$BACKUPS/replaced-$(now_stamp)
+	stop_install || restore_failed "stopping the install"
+	put_back_files "$SNAP" keys || restore_failed "putting the install's files back"
+	put_back_images "$SNAP" || restore_failed "putting the images back"
+	put_back_mox_config "$SNAP" || restore_failed "putting mox's configuration back"
+	put_back_mail "$SNAP" || restore_failed "putting mox's data back"
+	put_back_database "$SNAP" || restore_failed "putting the database back"
+	start_install || restore_failed "starting the versions put back (they did not answer within two minutes)"
+	step "Rolled back"
+	say "The server runs $(snapshot_versions "$SNAP") again,"
+	say "with the settings and files, the database and mox's mail data of ${SNAP##*/}."
+	say "Mail apps fetch their mailboxes anew."
+	say "What it replaced is kept: files and mox's data in $REPLACED,"
+	say "the database as $ASIDE_DB. Remove them when you no longer need them:"
+	say "  rm -r $REPLACED"
+	say "  $ENGINE compose -f $DIR/compose.yaml --env-file $DIR/.env exec postgres dropdb -U $user $ASIDE_DB"
+}
+
+if [ -n "$ROLLBACK" ]; then
+	if [ -n "$DOMAIN$MAIL_HOST$ADMIN$ADMIN_HOSTS$NEW_SITES$MOVE_FROM$MOVE_DUMP$IPS$PUBLIC_IP" ]; then
+		die "--rollback takes only --dir and --yes"
+	fi
+	rollback
+	exit 0
+fi
 
 # The administrator is named only by --admin, on a new install; a re-run reads the one named then.
 if [ -n "$ADMIN" ] && [ -f "$DIR/.env" ] && [ -z "$(env_value EIGENPOST_BOOTSTRAP_ADMIN_EMAIL)" ]; then
@@ -545,6 +959,20 @@ say "Sites:          ${SITE_HOSTS:-none}"
 say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
 say "Folder:         $DIR"
 say "Engine:         $ENGINE"
+
+# An upgrade saves what it is about to change, and from then on a failure puts it back. A new install,
+# or one that never finished starting, has nothing to go back to.
+if [ -z "$MOVE_FROM" ] && [ -f "$DIR/.env" ]; then
+	if [ -f "$DIR/mox/config/mox.conf" ] && [ -n "$(ls -A "$DIR/postgres" 2>/dev/null)" ]; then
+		snapshot
+		ARMED=1
+		trap on_exit EXIT
+		# Interrupted, the upgrade is undone too.
+		trap 'exit 130' INT TERM
+	else
+		say "No snapshot: the install in $DIR never finished, so there is nothing to go back to"
+	fi
+fi
 
 # --- Files ----------------------------------------------------------------------------------------
 
@@ -1521,6 +1949,8 @@ fi
 # --- Start ----------------------------------------------------------------------------------------
 
 step "Start"
+# From here the new versions may run, and change the database and mox's data.
+STARTED=1
 # The new webmail changes its database for good, and signing in with tokens deletes the stored passwords
 # one by one, so the database as it was before both is kept once.
 if [ -z "$yaml_written" ] && ! grep -q '^  identity:' "$DIR/config/eigenpost.yaml" && ! [ -s "$DIR/webmail.before-identity.dump" ]; then
@@ -1604,6 +2034,7 @@ else
 	if [ -n "$tokens" ]; then
 		set_env_value EIGENPOST_IDENTITY_CLIENT_SECRET "$identity_secret" \
 			"The webmail's secret at mox's identity service; mox.conf has its hash."
+		TOKENS_TURNED_ON=1
 		cp -p "$yaml" "$yaml.before-identity"
 		# From here mox.conf stays as it is: the operator file must never name a client mox doesn't know.
 		mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf.before-identity"
@@ -1680,6 +2111,8 @@ compose exec -T mox mox config dnsrecords "$DOMAIN" ||
 say "END DNS RECORDS"
 
 step "Done"
+# The upgrade went through; a later failure here would only be in what is printed.
+ARMED=
 say "Webmail:        https://$MAIL_HOST (once the records are set)"
 for host in $WEB_ADMIN_HOSTS; do say "Admin app:      https://$host"; done
 for site in $SITES; do
@@ -1700,6 +2133,9 @@ elif [ -n "$ADMIN" ]; then
 	fi
 else
 	say "Setup is finished. Administrators sign in to the admin app with their mailbox address."
+fi
+if [ -n "$SNAP" ]; then
+	say "Snapshot:       $SNAP, from before this upgrade; to go back to it: sh install.sh --rollback"
 fi
 if [ -n "$MOVE_FROM" ]; then
 	say "Moved in:       $MOVED_PEOPLE people, $MOVED_ADMINS administrators, from $MOVE_FROM (left as it was)"
