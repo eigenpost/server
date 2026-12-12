@@ -798,6 +798,38 @@ for ip in $check_ips; do
 	esac
 done
 
+# mox sends from every address it listens on, and other servers check each against SPF, which names
+# $MAIL_HOST (mx, a). An address $MAIL_HOST doesn't point to fails SPF without a word: an IPv6 address
+# without its AAAA record is the usual one. When the name already points here (DNS is in place), such
+# an address stays out of a new mox.conf; with mox.conf kept, it is said plainly. A name that doesn't
+# point here yet (a new server, or a move before the DNS switch) changes nothing.
+DNS_IPS=$IPS
+forward=$(for type in a aaaa; do
+	moxrun --entrypoint nslookup mox "-type=$type" "$MAIL_HOST" 2>/dev/null |
+		sed -n '/^Name:/,$s/^Address:[[:space:]]*//p'
+done | tr '\n' ' ' || true)
+points_here=
+for ip in ${PUBLIC_IP:-$IPS}; do
+	case " $forward " in *" $ip "*) points_here=1 ;; esac
+done
+if [ -n "$points_here" ]; then
+	kept=
+	for ip in ${PUBLIC_IP:-$IPS}; do
+		case " $forward " in *" $ip "*) kept="$kept $ip"; continue ;; esac
+		case $ip in *:*) record="$MAIL_HOST AAAA $ip" ;; *) record="$MAIL_HOST A $ip" ;; esac
+		if [ -f "$DIR/mox/config/mox.conf" ]; then
+			grep -q -- "- $ip\$" "$DIR/mox/config/mox.conf" &&
+				say "Address $ip: mox sends mail from it, but $MAIL_HOST doesn't point to it, so that mail" \
+					"fails SPF. Add this DNS record: $record"
+		elif [ -z "$PUBLIC_IP" ]; then
+			say "Address $ip: left out, because $MAIL_HOST doesn't point to it and mail sent from it" \
+				"would fail SPF. To use it, add this DNS record: $record, then add $ip under" \
+				"Listeners > public > IPs in $DIR/mox/config/mox.conf and restart mox."
+		fi
+	done
+	[ -n "$PUBLIC_IP" ] || [ -f "$DIR/mox/config/mox.conf" ] || IPS=${kept# }
+fi
+
 # --- mox ------------------------------------------------------------------------------------------
 
 step "Mail server"
@@ -1631,7 +1663,7 @@ say "provider sets that, not your DNS provider."
 say ""
 say "BEGIN DNS RECORDS"
 for host in "$MAIL_HOST" $WEB_ADMIN_HOSTS $SITE_HOSTS; do
-	for ip in ${PUBLIC_IP:-$IPS}; do
+	for ip in ${PUBLIC_IP:-$DNS_IPS}; do
 		case $ip in
 		*:*) say "$host.                    AAAA $ip" ;;
 		*) say "$host.                    A $ip" ;;
