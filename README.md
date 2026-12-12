@@ -3,6 +3,9 @@
 One script that turns a fresh Linux server into a mail server with Eigenpost's webmail on it: the
 [mox](https://github.com/mjl-/mox) mail server, the webmail, its database, and HTTPS.
 
+> **In development.** Eigenpost is not yet 1.0 and releases are likely to bring breaking changes. The
+> install is for new servers; each release's notes say how to upgrade to it.
+
 ## Install
 
 On a server with a public address, Docker (or rootful Podman) and a domain you control, as root, from
@@ -36,47 +39,6 @@ under Settings.
 For an unattended install, `--admin alice@example.com` names the first administrator outright: the
 install makes the mailbox, prints its one-time password, gives the admin app `admin.<domain>` (or the
 `--admin-host` names, once per host), and there is no browser setup.
-
-## Moving a webmail in
-
-A server that already runs Eigenpost's webmail on its own (the webmail's `compose.prod.yaml` folder, with
-`.env.prod`, `keys/` and `config/`) moves into a new install with everything it holds: people, sessions,
-settings, contacts, stored mailbox passwords, keys and brands. A webmail from before the rename, when it
-was Imapio, moves the same way: its `IMAPIO_` settings and `config/imapio.yaml` are read where the new
-names are missing. Stop the webmail, keeping its database running, then install into a folder of its
-own:
-
-```sh
-cd /opt/webmail && docker compose -f compose.prod.yaml --env-file .env.prod stop backend caddy
-sh install.sh --domain example.com --webmail-from /opt/webmail
-```
-
-With its database stopped too, `--webmail-dump webmail.dump` loads a dump of it instead
-(`pg_dump --format=custom`, as the webmail's backup guide makes it). The install only reads the old
-folder and database. It refuses an install folder that already holds one, an old webmail still running,
-and `--admin`.
-
-- **The database** is dumped from the old Postgres, loaded into the install's in one transaction and
-  brought to the install's version by the webmail's own migrate. A failed load keeps nothing, so the
-  install can simply be run again.
-- **The keys**: `keys/keyset.json` is copied, and `EIGENPOST_MASTER_KEY` comes into the install's `.env`,
-  so stored passwords open and signed-in browsers stay signed in.
-- **The administrator**: the old `EIGENPOST_BOOTSTRAP_ADMIN_EMAIL` is made administrator outright. Setup
-  isn't offered, since the webmail has people; the admin app gets the old file's `admin.hosts`, the
-  hosts set in its admin app, or `admin.<domain>`.
-- **The operator file** is merged into the install's. `signin` (with the install's domain added to a
-  list that has one), `addAccount`, `assistants`, `providers`, `default`, `limits`, `push` and the
-  `servers` entries come along, and every other file in `config/` (brand images, secret files) with
-  them. A `servers` entry naming the install's domain would send its people to the old mail server, so
-  that domain gets a first entry of its own on the install's mail server, carrying the old entry's
-  brand; an entry naming only that domain is left out. `webmail`, `trustProxy` and `bundled` are the
-  install's own; `systemMail` is left out, since its password is not carried (set it in the admin app).
-  The install prints each block it carried or left out, and why. The result is checked with the
-  webmail's own `config show`; a file it refuses falls back to the install's own, and the install says
-  so.
-
-Settings made in the old admin app live in its database and come along with it, and win over the file
-as before. Its old web address needs a `--redirect` to the mail host once its proxy is stopped.
 
 ## Other web sites on the server
 
@@ -136,7 +98,8 @@ Stated plainly:
 
 ## Upgrade
 
-Run `install.sh` again from a newer release, unpacked in a fresh folder (with `--dir` if the install is not in
+Read the release's notes first: each release says what upgrading to it takes, and when it needs a step by
+hand, which one. Then run `install.sh` again from that release, unpacked in a fresh folder (with `--dir` if the install is not in
 `/opt/eigenpost`):
 
 ```sh
@@ -148,8 +111,7 @@ sh install.sh
 ```
 
 It asks nothing, pulls the versions that release pins (in `images/Dockerfile`, which has to sit beside it,
-as `compose.yaml` does; the release's notes name them) and restarts; every file it generated before stays as it is (`sites.conf` changes only when sites are given), except that a mox that now offers ManageSieve
-or the identity service gets it turned on in `mox.conf` and the webmail's `bundled` block. It prints the records again, the admin app's
+as `compose.yaml` does; the release's notes name them) and restarts; every file it generated before stays as it is (`sites.conf` changes only when sites are given). It prints the records again, the admin app's
 addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
 on a re-run adds a host to those already there.
 
@@ -168,44 +130,6 @@ that came in and changes made since the snapshot are **not** in the server it pu
 deleted: what it replaced is in `backups/replaced-<UTC time>/`, and the database as
 `<name>_before_rollback_<time>`, until you remove them. IMAP clients fetch their mailboxes anew.
 
-### To 0.12
-
-0.12 of the webmail and the mox it comes with change their databases for good, so keep a copy of the whole
-folder first, with everything stopped:
-
-```sh
-docker compose -f /opt/eigenpost/compose.yaml down
-cp -a /opt/eigenpost /opt/eigenpost.before-0.12
-sh install.sh
-```
-
-Going back is that copy in the folder's place and the release you came from; mail that came in since is
-only in the newer folder.
-
-- **People stay signed in.** The webmail becomes a client of mox's identity service and trades each stored
-  password for tokens at its next use, then deletes it. The install turns that on after checking that
-  mox takes tokens on loopback, as the pinned one does (see [below](#the-webmail-signs-in-with-tokens));
-  with a mox that doesn't, it says so and everyone signs in
-  with passwords as before. It keeps the database as it was in `webmail.before-identity.dump`, and the files it edits beside them as
-  `*.before-identity`.
-- **Mail apps keep their passwords,** except one set to CRAM-MD5, which is gone: set it to the normal
-  password over TLS.
-- **With tokens on, a domain added from now on requires a second factor,** and its people's mail apps an app password. The
-  domain's **Access** page in the admin app makes it optional. Domains already there change nothing. One added
-  while tokens are off is marked the same way, and asks for it from the day they are turned on.
-- **An install whose `mox.conf` has `LegacyAuth` or `AuthPlainOnly`** is refused until they are taken out, since
-  this mox doesn't start with them.
-- **Afterwards,** open a domain in the admin app, then **System addresses**, and choose **Set up on all
-  domains**.
-
-### From before the rename
-
-An install made before the rename to Eigenpost (in `/opt/imapio`, its `.env` with `IMAPIO_` names) is
-upgraded the same way; a re-run without `--dir` finds it there. The re-run renames its settings to
-`EIGENPOST_` (keeping the old file as `.env.before-eigenpost`) and `config/imapio.yaml` to
-`config/eigenpost.yaml`, since the webmail from 0.7.0 on reads only the new names. Its folder, its
-database, the database's user and the compose project keep the name `imapio`.
-
 ## Test
 
 `make test` runs the install end to end on a simulated internet in containers: a DNS server, Let's
@@ -223,13 +147,9 @@ saves filters and an auto-reply through the webmail's API and checks that a filt
 outside lands in its folder, never in the inbox and with no new-mail event for it (the webmail's live
 events, which drive its notifications), that a forward reaches the outside mailbox with its DKIM
 signature valid, and that the auto-reply reaches it once for two messages, re-runs the install and
-checks nothing was lost and no code is printed, moves the unattended one from upstream mox to the
-previous release's webmail and mox, which turns ManageSieve on, signs its administrator in to that webmail,
-turns that into an install from before the rename (in `/opt/imapio`, with the old names and its database
-named `imapio`), re-runs it without `--dir` to add an admin host and take it to the versions under test,
-checks that it now has the new names, kept its folder, database and compose project, and that its person
-is still signed in, with tokens now (`TOKENS= make test` for a mox that takes none on loopback: with the
-stored password still), then tears it all down. Along the
+checks nothing was lost and no code is printed, checks that a failed upgrade undoes itself and that
+`--rollback` goes back, re-runs the unattended one to add an admin host and change its sites and checks
+that its person is still signed in, then tears it all down. Along the
 way it checks the other web sites: the server under test runs a small web server on its loopback (port
 8888) standing in for a webmail that was there before, installed with `--forward
 webmail.example.net=http://127.0.0.1:8888` and `--redirect www.example.com=https://example.org/`; the
@@ -237,26 +157,7 @@ client gets each over HTTPS with a valid certificate, the forwarded site sees th
 client's address in `X-Forwarded-For`, and the redirect keeps the path. Sites on the mail host, an
 admin host or mox's admin port, and a non-HTTP URL, are refused before anything is written; the
 upgrade keeps `sites.conf`; the unattended server's re-run changes one redirect to a page and adds
-another. A third server is a production server before its move. It runs the webmail on its own, a
-release from before the rename with the old names (`OLD_WEBMAIL_IMAGE`, by default
-`ghcr.io/eigenpost/webmail:0.5.0`), with Postgres, keys and an operator file with a brand, signed in to the other two servers' mailboxes through a small relay
-that hands their TLS ports to it in plain; Stalwart 0.16 (`test/stalwart.sh`) with `example.net` and
-`team.example.net`, three mailboxes with mail in several folders, flags and dates, an address book, an
-alias and an account allowed to sign in as any mailbox; and Caddy on 80 and 443 in front of another
-webmail on loopback. A mailbox of Stalwart's is signed in to the webmail, which stores its password, and
-has a filter. The move follows the production runbook: Stalwart restarted with only IMAP and its web
-interface on loopback, Caddy stopped, the install with `--webmail-from`, `--forward` and `--redirect`
-(it refuses while the old webmail runs, and with `--admin`), `team.example.net` added and both domains
-imported through the admin API from Stalwart's loopback IMAP (`<mailbox>%<mover>`, contacts on),
-passwords set for the mailboxes listed for reset, the carried servers entry of the second domain taken
-out of `eigenpost.yaml`, the alias and the filter made again, the records published and Stalwart stopped.
-Then each mailbox's folders, messages, flags and dates match Stalwart's, the stored password signs in
-unchanged and the cards are in the address book, mail goes in and out for both domains and the alias,
-the filter files mail at mox, the forwarded site and the redirect work, the old webmail's person signs
-in with the same password and is still administrator, a mailbox added before the move opens with its
-stored password, the brand and its logo show, setup is not offered, and the old webmail's files and
-database are unchanged. The rollback (install stopped, Stalwart's listeners back, Caddy and the old
-webmail started, the old records back) is timed until mail is delivered at Stalwart again. It needs the
+another. It needs the
 webmail image built from the webmail's current branch, `make webmail-image WEBMAIL_SRC=../webmail`, and
 Eigenpost's mox, `make mox-image MOX_SRC=../mox` (`eigenpost-mox:sieve`).
 
@@ -279,7 +180,7 @@ A version tag on a commit of main, `vMAJOR.MINOR.PATCH`, publishes a release (`.
 shellcheck once more, then the release with `eigenpost-server.tar.gz` (the same files as the source
 archive, under a name that stays the same, so the latest has a stable address) and notes naming the
 pinned images. The version is the installer's own, not any image's, since one release pins several:
-MAJOR when an upgrade needs the operator to do something by hand first (as for 0.12 above), MINOR for new
+MAJOR when an upgrade needs the operator to do something by hand first (its notes say what), MINOR for new
 pins or features, PATCH for fixes. A bad release is marked broken in its notes and followed by a fixed
 one; releases and published images are never changed or removed.
 
@@ -332,19 +233,17 @@ before the first certificate arrives.
 
 ### The webmail signs in with tokens
 
-With a mox that has the identity service, the webmail is its client `eigenpost-webmail`: `mox.conf` has the
+The webmail is the client `eigenpost-webmail` of mox's identity service: `mox.conf` has the
 secret's hash and `.env` the secret, `EIGENPOST_IDENTITY_CLIENT_SECRET`. The webmail trades a person's
 password for tokens once and keeps no password. Passkeys need the client's `Origins` in `mox.conf` too,
 which the install doesn't set.
 
 The webmail reaches mox in plain on loopback. The pinned mox takes tokens there, from the machine itself
 only: the listener must allow passwords without TLS and both ends of the connection be loopback.
-Connections from other machines need TLS. Another mox may take tokens over TLS only, 0.0.15-eigenpost.2
-among them, and a traded password can't be traded back: everyone would be locked out of the webmail. So the
-install turns the service on at mox, asks mox on each of the webmail's ports whether it offers the tokens'
-sign-in (`XOAUTH2`), and tells the webmail of it only if all of them do. If not, `mox.conf` goes back as it
-was and the webmail signs in with passwords. The service can't be left on at mox alone, since mox then
-requires a second factor of every domain added, which the webmail couldn't ask for.
+Connections from other machines need TLS. The install turns the service on at mox, asks mox on each of
+the webmail's ports whether it offers the tokens' sign-in (`XOAUTH2`), and tells the webmail of it only
+once all of them do: the operator file must never name a client mox doesn't know. If one doesn't,
+`mox.conf` goes back as it was and the install stops.
 
 TLS on `internal` is no way around that: mox keeps the names it may get certificates for per ACME account,
 each listener using it sets them anew, and `internal` would leave the mail host as the only one. Admin
@@ -387,8 +286,6 @@ the admin app can rotate them. `docker compose run --rm keys …` keeps working.
 Only the image lines of `.env` (the versions are the bundle's) and `compose.yaml` (the bundle's own
 file), and, when `--admin-host` names a new host, the admin hosts in `.env`, `admin.hosts` in
 `config/eigenpost.yaml` and a new handler in mox's `domains.conf`; the webmail then restarts to read it.
-A mox that newly offers ManageSieve, calendars or the identity service gets them in `mox.conf`, `.env` and
-`config/eigenpost.yaml`, once.
 Every other file is written only when it is missing: `.env`'s secrets, mox's configuration and
 keys, the webmail's operator file. A marker keeps an unattended install's first mailbox password from
 being set twice. Admin hosts set in the admin app live in mox's `domains.conf` and the webmail's
@@ -404,8 +301,6 @@ to mox in plain over loopback.
 ### mox with Sieve
 
 The mox `images/Dockerfile` pins is Eigenpost's build of mox (`ghcr.io/eigenpost/mox`), published from the fork's
-`v*-eigenpost*` tags; `EIGENPOST_MOX_IMAGE` runs another image, such as upstream's. The install asks the image whether it knows a ManageSieve listener
-(`mox config describe-static`) and only then writes one, since upstream mox refuses a `mox.conf` naming
-it. With it, the webmail's `bundled.sieve` names the loopback listener, and the webmail's filters and
-auto-reply run in mox at delivery. An install made with upstream mox moves to Eigenpost's on its next
-run.
+`v*-eigenpost*` tags. The install needs it: it always writes ManageSieve and CalDAV listeners and the
+identity service, which upstream mox doesn't have. The webmail's `bundled.sieve` names the loopback
+ManageSieve listener, and the webmail's filters and auto-reply run in mox at delivery.

@@ -22,12 +22,6 @@
 # file it generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a
 # re-run is added to the ones already there.
 #
-# A server that already runs Eigenpost's webmail on its own (its compose folder with .env.prod, keys/
-# and config/), also one from before the rename when it was Imapio, moves into a new install with
-# everything it holds: people, sessions, settings, stored passwords, keys and brands. Stop that webmail
-# first, keeping its database running:
-#   sh install.sh --domain example.com --webmail-from /opt/webmail [--webmail-dump webmail.dump]
-#
 # For tests, these environment variables replace the real internet:
 #   EIGENPOST_ACME_DIRECTORY   the certificate authority's ACME directory (default Let's Encrypt)
 #   EIGENPOST_EXTRA_CA         a PEM file of extra certificate authorities mox trusts
@@ -51,16 +45,13 @@ ADMIN_HOSTS=
 ADMIN=
 # The web sites given as flags, one "kind|host|URL" word each.
 NEW_SITES=
-# Set by --dir; /opt/eigenpost otherwise, or /opt/imapio when an install made before the rename is there.
+# Set by --dir; /opt/eigenpost otherwise.
 DIR=
 IPS=
 PUBLIC_IP=
 ASSUME_YES=
 ROLLBACK=
 FAILED_BECAUSE=
-# The webmail moved in, and a dump of its database to load instead of dumping it here.
-MOVE_FROM=
-MOVE_DUMP=
 
 T=$(printf '\t')
 
@@ -78,13 +69,11 @@ Usage: install.sh [--domain example.com] [--mail-host mail.example.com] [--dir /
                   [--ip ADDRESS[,ADDRESS]] [--public-ip ADDRESS] [--yes]
                   [--admin alice@example.com] [--admin-host admin.example.com]...
                   [--forward host=http://127.0.0.1:PORT]... [--redirect host=https://other.example/]...
-                  [--webmail-from /opt/webmail [--webmail-dump FILE]]
        install.sh --rollback [--dir /opt/eigenpost] [--yes]
 
   --domain      the first mail domain
   --mail-host   the mail server's host name (default mail.<domain>); the webmail answers there
-  --dir         where everything is kept (default /opt/eigenpost, or /opt/imapio when an install
-                from before the rename to Eigenpost is there)
+  --dir         where everything is kept (default /opt/eigenpost)
   --ip          the addresses mox listens on for the internet (default: this server's outgoing ones)
   --public-ip   the public address, when the server sits behind a one-to-one NAT
   --yes         never ask; fail when an answer is missing
@@ -109,14 +98,6 @@ certificate through mox and its DNS record printed at the end):
 
 Sites are kept in sites.conf in the install folder. A re-run keeps them, adds the ones it is given,
 and changes a host given again. The mail host and the admin app's hosts can't be sites.
-
-Moving a webmail already on this server into a new install (not with --admin):
-
-  --webmail-from  the folder Eigenpost's webmail runs from: its .env.prod (or .env), keys/keyset.json and
-                  config/, also one from before the rename, when it was Imapio. Its database is dumped
-                  from its running Postgres container; stop the rest of it first. The folder is only read
-  --webmail-dump  a dump of that database (pg_dump --format=custom) to load instead, when its Postgres
-                  is stopped
 
 A re-run upgrades. Before it changes anything it saves a snapshot in backups/ in the install folder
 (settings and files, image versions, the database, mox's mail data; the last 3 are kept), and a
@@ -147,8 +128,6 @@ while [ $# -gt 0 ]; do
 		shift 2
 		;;
 	--dir) DIR=${2:-}; shift 2 ;;
-	--webmail-from) MOVE_FROM=${2:-}; shift 2 ;;
-	--webmail-dump) MOVE_DUMP=${2:-}; shift 2 ;;
 	--ip) IPS=$(printf '%s' "${2:-}" | tr ',' ' '); shift 2 ;;
 	--public-ip) PUBLIC_IP=${2:-}; shift 2 ;;
 	--yes | -y) ASSUME_YES=1; shift ;;
@@ -160,15 +139,7 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "run as root: mox binds ports 25, 80 and 443"
 
-# Before the rename to Eigenpost, installs went into /opt/imapio. A re-run without --dir keeps such an
-# install where it is rather than making a second one beside it. Moving a webmail in always makes a
-# new install.
-if [ -z "$DIR" ]; then
-	DIR=/opt/eigenpost
-	if [ -z "$MOVE_FROM" ] && ! [ -f "$DIR/.env" ] && [ -f /opt/imapio/.env ]; then
-		DIR=/opt/imapio
-	fi
-fi
+DIR=${DIR:-/opt/eigenpost}
 # Absolute, as compose records the folder it ran from, by which the install's containers are found.
 if [ -d "$DIR" ]; then DIR=$(cd "$DIR" && pwd); fi
 
@@ -207,15 +178,8 @@ compose() {
 
 # --- Answers --------------------------------------------------------------------------------------
 
-# The value of $1 in environment file $2. An EIGENPOST_ name falls back to its IMAPIO_ name, which a
-# file written before the rename to Eigenpost holds.
-file_value() {
-	v=$(sed -n "s/^$1=//p" "$2" | tail -n 1)
-	case $1 in
-	EIGENPOST_*) [ -n "$v" ] || v=$(sed -n "s/^IMAPIO_${1#EIGENPOST_}=//p" "$2" | tail -n 1) ;;
-	esac
-	printf '%s\n' "$v"
-}
+# The value of $1 in environment file $2.
+file_value() { sed -n "s/^$1=//p" "$2" | tail -n 1; }
 # A value already in the install's .env wins over a question: a re-run asks nothing.
 env_value() {
 	[ -f "$DIR/.env" ] || return 0
@@ -245,9 +209,8 @@ SNAPSHOT_FILES='.env compose.yaml sites.conf config keys'
 SNAP=
 # Set once the snapshot is made: a failure from then on undoes the upgrade.
 ARMED=
-# Set once the new versions may have started, and once the webmail began trading passwords for tokens.
+# Set once the new versions may have started.
 STARTED=
-TOKENS_TURNED_ON=
 # Where a restore puts what it replaces, and the name the replaced database keeps.
 REPLACED=
 ASIDE_DB=
@@ -255,8 +218,7 @@ PG=
 
 now_stamp() { date -u +%Y%m%dT%H%M%SZ; }
 
-# The running container of the install's service $1. Found by the folder compose ran from, so an
-# install started under another project name is found too.
+# The running container of the install's service $1, found by the folder compose ran from.
 running() {
 	c=$("$ENGINE" ps -q --filter "label=com.docker.compose.project.working_dir=$DIR" \
 		--filter "label=com.docker.compose.service=$1" | head -n 1)
@@ -524,7 +486,7 @@ snapshot_versions() {
 }
 
 # A failed upgrade puts back what it changed. Files always; the database (and the keys with it) when a
-# migration ran or the webmail began trading passwords for tokens; mox's data when a different mox ran
+# migration ran; mox's data when a different mox ran
 # on it. Then the old versions start.
 undo_upgrade() {
 	step "Undoing the upgrade"
@@ -548,7 +510,7 @@ undo_upgrade() {
 	PG=$(running postgres)
 	schema=unknown
 	[ -z "$PG" ] || schema=$(schema_version)
-	if [ -n "$TOKENS_TURNED_ON" ] || [ "$schema" = unknown ] || [ "$schema" != "$(cat "$SNAP/schema")" ]; then
+	if [ "$schema" = unknown ] || [ "$schema" != "$(cat "$SNAP/schema")" ]; then
 		migrated=1
 	fi
 	new_mox=$("$ENGINE" image inspect --format '{{.Id}}' "$(env_value MOX_IMAGE)" 2>/dev/null || echo unknown)
@@ -625,7 +587,7 @@ rollback() {
 }
 
 if [ -n "$ROLLBACK" ]; then
-	if [ -n "$DOMAIN$MAIL_HOST$ADMIN$ADMIN_HOSTS$NEW_SITES$MOVE_FROM$MOVE_DUMP$IPS$PUBLIC_IP" ]; then
+	if [ -n "$DOMAIN$MAIL_HOST$ADMIN$ADMIN_HOSTS$NEW_SITES$IPS$PUBLIC_IP" ]; then
 		die "--rollback takes only --dir and --yes"
 	fi
 	rollback
@@ -637,114 +599,6 @@ if [ -n "$ADMIN" ] && [ -f "$DIR/.env" ] && [ -z "$(env_value EIGENPOST_BOOTSTRA
 	die "--admin names the administrator of a new install; add administrators in the admin app"
 fi
 
-# mox from its 0.0.15-eigenpost.2 on doesn't start with these two settings, which carried passwords over
-# from a server mox replaced. Taking them out locks out whoever never signed in since, so it is the
-# operator's to do, and nothing is changed until then.
-if [ -f "$DIR/mox/config/mox.conf" ] && grep -qE '^(LegacyAuth|AuthPlainOnly):' "$DIR/mox/config/mox.conf"; then
-	die "$DIR/mox/config/mox.conf has LegacyAuth or AuthPlainOnly, which this mox no longer knows; see \"To 0.10 with the bundled mox\" in the webmail's docs/hosting/upgrading.md, take them out, then run this again"
-fi
-
-# --- A webmail moved in ---------------------------------------------------------------------------
-
-# The webmail's own compose folder, as docs/hosting in the webmail repository sets it up: .env.prod (or
-# .env) with the database's name and user and the master key, keys/keyset.json, config/eigenpost.yaml and
-# its brand files, and a Postgres container started from that folder. It is only read. A webmail from
-# before the rename to Eigenpost has IMAPIO_ names in its environment file and config/imapio.yaml; those
-# are read when the new names are missing.
-OLD_ENV=
-OLD_CONFIG=
-OLD_DB_CONTAINER=
-# A value from the old webmail's environment file, without quotes around it.
-old_env() {
-	file_value "$1" "$OLD_ENV" | sed "s/^\"\(.*\)\"\$/\1/; s/^'\(.*\)'\$/\1/"
-}
-# The running container of service $1 that compose started from the old webmail's folder.
-old_container() {
-	"$ENGINE" ps -q --filter "label=com.docker.compose.project.working_dir=$MOVE_FROM" \
-		--filter "label=com.docker.compose.service=$1"
-}
-# The admin app's hosts in operator file $1's admin block, one per line, in flow ([a, b]) or block (- a)
-# form.
-old_admin_hosts() {
-	awk '
-		/^[^ \t#-]/ { admin = ($0 ~ /^admin[ \t]*:[ \t]*(#.*)?$/); list = 0; next }
-		!admin { next }
-		/^[ \t]+hosts[ \t]*:/ {
-			v = $0
-			sub(/^[ \t]+hosts[ \t]*:[ \t]*/, "", v)
-			if (v ~ /^\[/) {
-				sub(/^\[/, "", v)
-				sub(/\].*$/, "", v)
-				n = split(v, a, ",")
-				for (i = 1; i <= n; i++) {
-					gsub(/[ \t"\047]/, "", a[i])
-					if (a[i] != "") print a[i]
-				}
-			} else list = 1
-			next
-		}
-		list && /^[ \t]+-/ {
-			v = $0
-			sub(/^[ \t]+-[ \t]*/, "", v)
-			sub(/[ \t]+#.*$/, "", v)
-			gsub(/[ \t"\047]/, "", v)
-			if (v != "") print v
-			next
-		}
-		list && /^[ \t]+[A-Za-z]/ { list = 0 }
-	' "$1"
-}
-if [ -n "$MOVE_DUMP" ] && [ -z "$MOVE_FROM" ]; then
-	die "--webmail-dump goes with --webmail-from, which names the webmail's folder (its keys and settings)"
-fi
-if [ -n "$MOVE_FROM" ]; then
-	[ -d "$MOVE_FROM" ] || die "--webmail-from: no folder $MOVE_FROM"
-	MOVE_FROM=$(cd "$MOVE_FROM" && pwd)
-	[ -z "$ADMIN" ] || die "--admin and --webmail-from don't go together: the moved webmail brings its administrators"
-	[ "$MOVE_FROM" != "$(cd "$DIR" 2>/dev/null && pwd)" ] || die "the install needs a folder of its own, not $MOVE_FROM; pass --dir"
-	# Moving in fills a new install's database; one with data of its own would lose it.
-	if [ -f "$DIR/.env" ] || [ -e "$DIR/keys/keyset.json" ] || [ -n "$(ls -A "$DIR/postgres" 2>/dev/null)" ]; then
-		die "$DIR already holds an install; --webmail-from moves a webmail into a new one only"
-	fi
-	for f in .env.prod .env; do
-		if [ -f "$MOVE_FROM/$f" ]; then
-			OLD_ENV=$MOVE_FROM/$f
-			break
-		fi
-	done
-	[ -n "$OLD_ENV" ] || die "--webmail-from: no .env.prod or .env in $MOVE_FROM"
-	[ -s "$MOVE_FROM/keys/keyset.json" ] ||
-		die "--webmail-from: no keys/keyset.json in $MOVE_FROM; without it the stored passwords can't be opened"
-	for f in eigenpost.yaml imapio.yaml; do
-		if [ -f "$MOVE_FROM/config/$f" ]; then
-			OLD_CONFIG=$MOVE_FROM/config/$f
-			break
-		fi
-	done
-	OLD_DB_USER=$(old_env POSTGRES_USER)
-	OLD_DB_USER=${OLD_DB_USER:-postgres}
-	OLD_DB_NAME=$(old_env POSTGRES_DB)
-	OLD_DB_NAME=${OLD_DB_NAME:-$OLD_DB_USER}
-	case $OLD_DB_USER$OLD_DB_NAME in
-	*[!A-Za-z0-9_-]*) die "--webmail-from: POSTGRES_USER and POSTGRES_DB in $OLD_ENV must be plain names" ;;
-	esac
-	# A webmail still running holds the ports the install needs, and could write while it is dumped.
-	for service in backend caddy; do
-		[ -z "$(old_container "$service")" ] ||
-			die "the webmail in $MOVE_FROM is still running; stop it, keeping its database: $ENGINE compose stop backend caddy (from that folder, with its -f and --env-file)"
-	done
-	if [ -n "$MOVE_DUMP" ]; then
-		[ -s "$MOVE_DUMP" ] || die "--webmail-dump: no dump at $MOVE_DUMP"
-	else
-		OLD_DB_CONTAINER=$(old_container postgres | head -n 1)
-		[ -n "$OLD_DB_CONTAINER" ] ||
-			die "the webmail's database in $MOVE_FROM is not running; start it alone ($ENGINE compose up -d postgres, from that folder), or pass --webmail-dump with a dump of it"
-	fi
-	# The old operator file's admin hosts stay the admin app's, as if given with --admin-host.
-	if [ -n "$OLD_CONFIG" ]; then
-		ADMIN_HOSTS="$ADMIN_HOSTS $(old_admin_hosts "$OLD_CONFIG" | tr '\n' ' ')"
-	fi
-fi
 [ -n "$DOMAIN" ] || DOMAIN=$(env_value EIGENPOST_DOMAIN)
 [ -n "$MAIL_HOST" ] || MAIL_HOST=$(env_value EIGENPOST_MAIL_HOST)
 [ -n "$ADMIN" ] || ADMIN=$(env_value EIGENPOST_BOOTSTRAP_ADMIN_EMAIL)
@@ -947,14 +801,8 @@ is_private() {
 
 say "Domain:         $DOMAIN"
 say "Mail host:      $MAIL_HOST"
-if [ -n "$MOVE_FROM" ]; then
-	say "Moving in:      the webmail in $MOVE_FROM${MOVE_DUMP:+, its database from $MOVE_DUMP}"
-	say "Administrator:  the moved webmail's"
-	say "Admin app:      ${ADMIN_HOSTS:-from the moved webmail, or admin.$DOMAIN}"
-else
-	say "Administrator:  ${ADMIN:-set up in the browser}"
-	say "Admin app:      ${ADMIN_HOSTS:-set up in the browser}"
-fi
+say "Administrator:  ${ADMIN:-set up in the browser}"
+say "Admin app:      ${ADMIN_HOSTS:-set up in the browser}"
 say "Sites:          ${SITE_HOSTS:-none}"
 say "Addresses:      $IPS${PUBLIC_IP:+ (public $PUBLIC_IP)}"
 say "Folder:         $DIR"
@@ -962,7 +810,7 @@ say "Engine:         $ENGINE"
 
 # An upgrade saves what it is about to change, and from then on a failure puts it back. A new install,
 # or one that never finished starting, has nothing to go back to.
-if [ -z "$MOVE_FROM" ] && [ -f "$DIR/.env" ]; then
+if [ -f "$DIR/.env" ]; then
 	if [ -f "$DIR/mox/config/mox.conf" ] && [ -n "$(ls -A "$DIR/postgres" 2>/dev/null)" ]; then
 		snapshot
 		ARMED=1
@@ -1002,26 +850,6 @@ WEBMAIL_IMAGE=${EIGENPOST_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE_PIN}
 MOX_IMAGE=${EIGENPOST_MOX_IMAGE:-$MOX_IMAGE_PIN}
 
 step "Settings"
-if [ -f "$DIR/.env" ] && grep -q '^IMAPIO_' "$DIR/.env"; then
-	# An install made before the rename to Eigenpost: its settings take the names the webmail now
-	# reads, and its operator file the name the webmail now opens. Its database, the database's user
-	# and its compose project keep the name imapio: renaming a live database gains nothing, and a new
-	# project name would start a second set of containers beside the running ones.
-	cp "$DIR/.env" "$DIR/.env.before-eigenpost"
-	kept=
-	for key in POSTGRES_USER POSTGRES_DB COMPOSE_PROJECT_NAME; do
-		grep -q "^$key=" "$DIR/.env" || kept="$kept $key"
-	done
-	sed -i 's/^IMAPIO_/EIGENPOST_/' "$DIR/.env"
-	if [ -n "$kept" ]; then
-		printf '\n# Kept from before the rename to Eigenpost.\n' >>"$DIR/.env"
-		for key in $kept; do printf '%s=imapio\n' "$key" >>"$DIR/.env"; done
-	fi
-	if [ -f "$DIR/config/imapio.yaml" ] && ! [ -e "$DIR/config/eigenpost.yaml" ]; then
-		mv "$DIR/config/imapio.yaml" "$DIR/config/eigenpost.yaml"
-	fi
-	say "$DIR/.env: settings renamed to EIGENPOST_ (the old file is .env.before-eigenpost); config/imapio.yaml is now config/eigenpost.yaml"
-fi
 if [ -f "$DIR/.env" ]; then
 	say "$DIR/.env kept; image versions set to this bundle's"
 	# Only the image lines change, and the admin hosts when one was added; everything else stays as
@@ -1037,17 +865,6 @@ if [ -f "$DIR/.env" ]; then
 else
 	db_password=$(rand_hex 24)
 	master_key=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n')
-	# A moved webmail keeps its master key: the access tokens it signed stay good, and its keyset's
-	# first key came from it.
-	if [ -n "$MOVE_FROM" ]; then
-		old_key=$(old_env EIGENPOST_MASTER_KEY)
-		case $old_key in
-		"") say "No EIGENPOST_MASTER_KEY (or IMAPIO_MASTER_KEY) in $OLD_ENV; a new one signs access tokens, so browsers fetch new ones" ;;
-		*[!A-Za-z0-9+/=]*) die "the master key in $OLD_ENV is not base64" ;;
-		*) master_key=$old_key ;;
-		esac
-		unset old_key
-	fi
 	cat >"$DIR/.env" <<EOF
 # Written once by install.sh. Back it up with the rest of this folder; the master key and keys/ are
 # needed to read the stored passwords. Re-running install.sh changes only the image lines.
@@ -1071,18 +888,14 @@ EOF
 	if [ -n "$ADMIN" ]; then
 		printf '\n# The first administrator, named by --admin; the browser setup is skipped.\nEIGENPOST_BOOTSTRAP_ADMIN_EMAIL=%s\n' "$ADMIN" >>"$DIR/.env"
 	fi
-	if [ -n "$MOVE_FROM" ]; then
-		printf '\n# The webmail in %s moved in on %s.\n' "$MOVE_FROM" "$(date -u +%Y-%m-%d)" >>"$DIR/.env"
-	fi
 	say "$DIR/.env written"
 fi
 
-# The install's database and its user: eigenpost, or imapio on an install made before the rename.
+# The install's database and its user, as .env names them.
 DB_USER=$(env_value POSTGRES_USER)
 DB_USER=${DB_USER:-eigenpost}
 DB_NAME=$(env_value POSTGRES_DB)
 DB_NAME=${DB_NAME:-$DB_USER}
-sql() { compose exec -T postgres psql -q -t -A -U "$DB_USER" -d "$DB_NAME" "$@"; }
 database_up() {
 	compose up -d postgres >/dev/null 2>&1 || return 1
 	tries=0
@@ -1101,107 +914,6 @@ for image in "$(env_value MOX_IMAGE)" "$(env_value WEBMAIL_IMAGE)" "$(env_value 
 		"$ENGINE" pull "$image"
 	fi
 done
-
-# --- The webmail moved in -------------------------------------------------------------------------
-
-# The admin app's hosts the moved webmail's admin app set (in its database), which mox must serve too.
-MOVED_ADMIN_HOSTS=
-MOVED_PEOPLE=
-MOVED_ADMINS=
-if [ -n "$MOVE_FROM" ]; then
-	step "Moving the webmail in"
-	DUMP=$DIR/.webmail.dump
-	# Nothing of a failed move is kept, so running the install again starts it afresh. The old
-	# webmail's folder and database were only read.
-	move_failed() {
-		say "install: $1" >&2
-		compose down >/dev/null 2>&1 || say "could not stop the install's database; run: $ENGINE compose -f $DIR/compose.yaml down"
-		rm -rf "$DIR/postgres" "$DIR/.env" "$DIR/keys/keyset.json" "$DUMP"
-		die "nothing was moved; the webmail in $MOVE_FROM is as it was"
-	}
-	if [ -n "$MOVE_DUMP" ]; then
-		cp "$MOVE_DUMP" "$DUMP"
-		say "Database: the dump $MOVE_DUMP"
-	else
-		"$ENGINE" exec "$OLD_DB_CONTAINER" pg_dump -U "$OLD_DB_USER" -d "$OLD_DB_NAME" --format=custom >"$DUMP" ||
-			move_failed "could not dump the database $OLD_DB_NAME from the webmail's Postgres"
-		say "Database: $OLD_DB_NAME dumped from the webmail's Postgres"
-	fi
-
-	database_up || move_failed "the install's database did not start"
-	# One transaction: a dump that doesn't load leaves nothing behind. Objects come to the install's own
-	# database user, whatever the webmail's was called.
-	if [ "$(head -c 5 "$DUMP")" = PGDMP ]; then
-		compose exec -T postgres pg_restore -U "$DB_USER" -d "$DB_NAME" --no-owner --no-acl --exit-on-error \
-			--single-transaction <"$DUMP" || move_failed "the dump did not load"
-	else
-		compose exec -T postgres psql -q -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 --single-transaction \
-			<"$DUMP" >/dev/null || move_failed "the dump did not load; a plain SQL dump needs pg_dump --no-owner --no-acl"
-	fi
-	rm "$DUMP"
-	# The webmail's own migrate brings the database to the version the install runs, now rather than at
-	# the start below, so what follows reads it as that version does.
-	compose run --rm -T migrate >/dev/null ||
-		move_failed "the install's webmail could not bring the database to its version (an older webmail can't take a newer one's database)"
-	say "Database: loaded and brought to the install's version"
-
-	# The old webmail named its administrator in its environment; that person is one here outright.
-	old_admin=$(old_env EIGENPOST_BOOTSTRAP_ADMIN_EMAIL | tr '[:upper:]' '[:lower:]')
-	if [ -n "$old_admin" ]; then
-		printf "UPDATE users SET is_administrator = true WHERE sign_in_address = :'address';\n" |
-			sql -v address="$old_admin" >/dev/null || move_failed "could not make $old_admin an administrator"
-	fi
-	MOVED_PEOPLE=$(echo 'SELECT count(*) FROM users;' | sql)
-	MOVED_ADMINS=$(echo 'SELECT count(*) FROM users WHERE is_administrator;' | sql)
-	moved_mailboxes=$(echo 'SELECT count(*) FROM mail_accounts;' | sql)
-	say "Database: $MOVED_PEOPLE people, $moved_mailboxes mailboxes, $MOVED_ADMINS administrators"
-	settings=$(echo 'SELECT string_agg(key, $$ $$ ORDER BY key) FROM operator_settings;' | sql)
-	if [ -n "$settings" ]; then
-		say "Settings made in the old admin app kept, and they win over eigenpost.yaml: $settings"
-		case " $settings " in
-		*" mailServers "*) say "  Check its mail servers in the admin app: one for $DOMAIN would send its people elsewhere than this mox" ;;
-		esac
-	fi
-	for host in $(echo "SELECT h FROM operator_settings, jsonb_array_elements_text(value->'hosts') h WHERE key = 'adminHosts';" | sql); do
-		host=$(lower "$host")
-		valid_name "$host" || continue
-		case " $SITE_HOSTS " in
-		*" $host "*) move_failed "the old admin app's host $host is also given as a site" ;;
-		esac
-		MOVED_ADMIN_HOSTS="$MOVED_ADMIN_HOSTS $host"
-	done
-	# Setup is done on a webmail with people, so the admin app needs an address of its own.
-	if [ -z "$ADMIN_HOSTS$MOVED_ADMIN_HOSTS" ]; then
-		case " $SITE_HOSTS " in
-		*" admin.$DOMAIN "*) say "No admin app host: admin.$DOMAIN is a site. Run the install again with --admin-host" ;;
-		*)
-			ADMIN_HOSTS=admin.$DOMAIN
-			sed -i "s|^EIGENPOST_ADMIN_HOSTS=.*|EIGENPOST_ADMIN_HOSTS=$ADMIN_HOSTS|" "$DIR/.env"
-			;;
-		esac
-	fi
-
-	cp "$MOVE_FROM/keys/keyset.json" "$DIR/keys/keyset.json"
-	chown 65532:65532 "$DIR/keys/keyset.json"
-	chmod 600 "$DIR/keys/keyset.json"
-	say "Keys: keyset.json copied"
-	# The operator file's other files, brand images and secret files among them, keep their paths beside
-	# the operator file, which is merged below. Files the install writes itself stay the install's.
-	for f in "$MOVE_FROM"/config/* "$MOVE_FROM"/config/.[!.]*; do
-		[ -e "$f" ] || continue
-		name=$(basename "$f")
-		case $name in
-		eigenpost.yaml | imapio.yaml | mox-admin-password | extra-ca.pem) continue ;;
-		esac
-		if [ -e "$DIR/config/$name" ]; then
-			say "Config: $name left out; the install has one"
-			continue
-		fi
-		cp -R "$f" "$DIR/config/$name"
-		chown -R 65532:65532 "$DIR/config/$name"
-		say "Config: $name copied"
-	done
-fi
 
 # --- Checks: reported, never fatal ----------------------------------------------------------------
 
@@ -1294,18 +1006,9 @@ dkim_b=$(dkim_key b)
 selector_a=${dkim_a%%._domainkey.*}
 selector_b=${dkim_b%%._domainkey.*}
 
-# ManageSieve, for the webmail's filters and auto-reply, when this mox offers it: on 4190 with STARTTLS
-# for mail apps, and plain on loopback for the webmail, like its IMAP.
-SIEVE=
-if moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q 'ManageSieve:'; then
-	SIEVE=1
-fi
-# Calendars, when this mox offers CalDAV: over HTTPS on the public listener for phones and calendar
-# apps, and over plain HTTP on loopback, beside the admin interface, for the webmail.
-CALDAV=
-if moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q 'CalDAVHTTPS:'; then
-	CALDAV=1
-fi
+# ManageSieve, for the webmail's filters and auto-reply: on 4190 with STARTTLS for mail apps, and plain
+# on loopback for the webmail, like its IMAP. Calendars over CalDAV: HTTPS on the public listener for
+# phones and calendar apps, plain HTTP on loopback, beside the admin interface, for the webmail.
 caldav_listener() {
 	if [ "$1" = public ]; then
 		say "${T}${T}CalDAVHTTPS:"
@@ -1324,45 +1027,6 @@ sieve_listener() {
 
 if [ -f "$MOXCONF/mox.conf" ]; then
 	say "mox.conf kept"
-	# A mox that now offers ManageSieve gets it in a mox.conf written before it did: on the public
-	# listener, before its IMAPS, and on the internal one, before its IMAP. mox checks the result.
-	if [ -n "$SIEVE" ] && ! grep -q 'ManageSieve:' "$MOXCONF/mox.conf"; then
-		cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-sieve"
-		while IFS= read -r line; do
-			case $line in
-			"${T}${T}IMAPS:") sieve_listener public ;;
-			"${T}${T}IMAP:") sieve_listener internal ;;
-			esac
-			printf '%s\n' "$line"
-		done <"$MOXCONF/mox.conf.before-sieve" >"$MOXCONF/mox.conf"
-		if moxrun mox mox config test >/dev/null 2>&1; then
-			rm "$MOXCONF/mox.conf.before-sieve"
-			say "mox.conf: ManageSieve enabled"
-		else
-			mv "$MOXCONF/mox.conf.before-sieve" "$MOXCONF/mox.conf"
-			SIEVE=
-			say "mox.conf: could not enable ManageSieve; left as it was. Add a ManageSieve listener by hand."
-		fi
-	fi
-	# Likewise CalDAV, in a mox.conf written before mox offered it: before the public listener's
-	# MTASTSHTTPS and the internal one's AdminHTTP.
-	if [ -n "$CALDAV" ] && ! grep -q 'CalDAVHTTPS:' "$MOXCONF/mox.conf"; then
-		cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.before-caldav"
-		while IFS= read -r line; do
-			case $line in
-			"${T}${T}MTASTSHTTPS:") caldav_listener public ;;
-			"${T}${T}AdminHTTP:") caldav_listener internal ;;
-			esac
-			printf '%s\n' "$line"
-		done <"$MOXCONF/mox.conf.before-caldav" >"$MOXCONF/mox.conf"
-		if moxrun mox mox config test >/dev/null 2>&1; then
-			rm "$MOXCONF/mox.conf.before-caldav"
-			say "mox.conf: calendars enabled"
-		else
-			mv "$MOXCONF/mox.conf.before-caldav" "$MOXCONF/mox.conf"
-			say "mox.conf: could not enable calendars; left as it was. Add CalDAVHTTPS and CalDAVHTTP listeners by hand."
-		fi
-	fi
 else
 	{
 		say "# Written once by install.sh. mox reads it at start; edit, then restart mox."
@@ -1398,10 +1062,10 @@ else
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}IMAPS:"
 		say "${T}${T}${T}Enabled: true"
-		[ -z "$SIEVE" ] || sieve_listener public
+		sieve_listener public
 		say "${T}${T}AutoconfigHTTPS:"
 		say "${T}${T}${T}Enabled: true"
-		[ -z "$CALDAV" ] || caldav_listener public
+		caldav_listener public
 		say "${T}${T}MTASTSHTTPS:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}WebserverHTTP:"
@@ -1417,7 +1081,7 @@ else
 		say "${T}${T}IMAP:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}NoRequireSTARTTLS: true"
-		[ -z "$SIEVE" ] || sieve_listener internal
+		sieve_listener internal
 		say "${T}${T}Submission:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}NoRequireSTARTTLS: true"
@@ -1425,7 +1089,7 @@ else
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}Port: 1080"
 		say "${T}${T}${T}Path: /account/"
-		[ -z "$CALDAV" ] || caldav_listener internal
+		caldav_listener internal
 		say "${T}${T}AdminHTTP:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}${T}Port: 1080"
@@ -1525,7 +1189,7 @@ fi
 # Admin hosts get their handlers here, on the first run as on later ones that add a host. A new one
 # goes first in the list; mox reloads domains.conf when it changes. imapio-admin-<host> is the stored
 # name from before the rename to Eigenpost, which the webmail also gives the handlers it adds.
-for host in $ADMIN_HOSTS $MOVED_ADMIN_HOSTS; do
+for host in $ADMIN_HOSTS; do
 	grep -qF "LogName: imapio-admin-$host" "$MOXCONF/domains.conf" && continue
 	grep -q '^WebHandlers:$' "$MOXCONF/domains.conf" || say "WebHandlers:" >>"$MOXCONF/domains.conf"
 	web_handler "$host" "imapio-admin-$host" >"$MOXCONF/handler.tmp"
@@ -1660,6 +1324,7 @@ webmail: "https://$MAIL_HOST"
 bundled:
   imap:  {host: "$MAIL_HOST", port: 143, tls: "none"}
   smtp:  {host: "$MAIL_HOST", port: 587, tls: "none"}
+  sieve: {host: "$MAIL_HOST", port: 4190, tls: "none"}
   admin: "http://$MAIL_HOST:1080/admin/"
   adminPasswordFile: mox-admin-password
 
@@ -1676,210 +1341,9 @@ admin:
 EOF
 	fi
 }
-# The webmail's own `config` command on the operator file: it checks the file as the webmail reads it.
-webmail_config() {
-	"$ENGINE" run --rm --user 0 -v "$DIR/config:/etc/eigenpost" "$(env_value WEBMAIL_IMAGE)" \
-		config --file /etc/eigenpost/eigenpost.yaml "$@"
-}
 
-# The moved webmail's operator file $1, as this install takes it: the blocks it keeps, on stdout, and a
-# line per block carried or left out, and why, in file $2. Domain $DOMAIN is this install's mail
-# server's: a servers entry naming it would send its people elsewhere, so a first entry sends them to
-# mox, with the old entry's brand.
-carry_config() {
-	sieve_ep=
-	[ -z "$SIEVE" ] || sieve_ep="{host: \"$MAIL_HOST\", port: 4190, tls: \"none\"}"
-	awk -v domain="$DOMAIN" -v report="$2" \
-		-v imap="{host: \"$MAIL_HOST\", port: 143, tls: \"none\"}" \
-		-v smtp="{host: \"$MAIL_HOST\", port: 587, tls: \"none\"}" -v sieve="$sieve_ep" '
-		function note(s) { print s > report }
-		function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-		function unquote(s) {
-			s = trim(s)
-			if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
-			return tolower(s)
-		}
-		function spaces(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
-		function indent(s) { match(s, /^ */); return RLENGTH }
-		function blank(s) { return s ~ /^[ \t]*(#.*)?$/ }
-		# Whether domain pattern p (a domain, * for any run of characters) matches domain d.
-		function matches(p, d,   r, i, c) {
-			if (p !~ /^[a-z0-9.*-]+$/) return 0
-			r = ""
-			for (i = 1; i <= length(p); i++) {
-				c = substr(p, i, 1)
-				if (c == ".") r = r "[.]"
-				else if (c == "*") r = r ".*"
-				else r = r c
-			}
-			return d ~ ("^" r "$")
-		}
-		# Line i of the servers entry starting at line first, with its "- " turned into spaces, so the
-		# entry is a mapping at indentation key.
-		function entry_line(i, first, key) {
-			if (i == first) return spaces(key) substr(L[i], key + 1)
-			return L[i]
-		}
-		# The domains of the entry on lines first..last, keys at indentation key, space-separated; ""
-		# when they can not be read.
-		function entry_domains(first, last, key,   i, t, v, n, a, j, out, list) {
-			out = ""
-			for (i = first; i <= last; i++) {
-				t = entry_line(i, first, key)
-				if (indent(t) != key || t !~ /^ *domains[ \t]*:/) continue
-				v = t
-				sub(/^ *domains[ \t]*:[ \t]*/, "", v)
-				if (v ~ /^\[/) {
-					if (v !~ /\]/) return ""
-					sub(/^\[/, "", v)
-					sub(/\].*$/, "", v)
-					n = split(v, a, ",")
-					for (j = 1; j <= n; j++) if (unquote(a[j]) != "") out = out " " unquote(a[j])
-					return trim(out)
-				}
-				if (!blank(v)) return ""
-				for (j = i + 1; j <= last && (blank(L[j]) || indent(L[j]) > key); j++) {
-					if (blank(L[j])) continue
-					if (L[j] !~ /^ *- /) return ""
-					v = L[j]
-					sub(/^ *- */, "", v)
-					sub(/[ \t]+#.*$/, "", v)
-					out = out " " unquote(v)
-				}
-				return trim(out)
-			}
-			return ""
-		}
-		# The brand block of the entry on lines first..last, keys at indentation key; "" for none.
-		function entry_brand(first, last, key,   i, j, t, out) {
-			for (i = first; i <= last; i++) {
-				t = entry_line(i, first, key)
-				if (indent(t) != key || t !~ /^ *brand[ \t]*:/) continue
-				out = t "\n"
-				for (j = i + 1; j <= last && (blank(L[j]) || indent(L[j]) > key); j++) out = out L[j] "\n"
-				return out
-			}
-			return ""
-		}
-		{ L[++N] = $0 }
-		END {
-			# The top-level keys. Comments and blank lines at the margin after a block belong to the
-			# next one.
-			nb = 0
-			for (i = 1; i <= N; i++) {
-				if (L[i] ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:/) {
-					nb++
-					start[nb] = i
-					k = L[i]
-					sub(/[ \t]*:.*/, "", k)
-					name[nb] = k
-				}
-			}
-			for (b = 1; b <= nb; b++) {
-				e = (b < nb ? start[b + 1] - 1 : N)
-				while (e > start[b] && (L[e] ~ /^#/ || L[e] ~ /^[ \t]*$/ || L[e] == "---")) e--
-				end[b] = e
-				from[b] = (b == 1 ? 1 : end[b - 1] + 1)
-			}
-			signin = 0
-			for (b = 1; b <= nb; b++) {
-				k = name[b]
-				if (k == "signin" || k == "addAccount" || k == "assistants" || k == "providers" || k == "default" || k == "limits" || k == "push") {
-					if (k == "signin") signin = 1
-					printf "\n"
-					for (i = from[b]; i <= end[b]; i++) if (L[i] != "---") print L[i]
-					note("carried: " k)
-				} else if (k == "servers") {
-					servers(b)
-				} else if (k == "webmail") {
-					note("left out: webmail; this install answers at its mail host")
-				} else if (k == "trustProxy") {
-					note("left out: trustProxy; mox forwards from 127.0.0.1, which this install trusts")
-				} else if (k == "bundled") {
-					note("left out: bundled; this install has its own mail server")
-				} else if (k == "admin") {
-					note("carried: admin hosts, as the admin app'"'"'s hosts here")
-				} else if (k == "systemMail") {
-					note("left out: systemMail; its password is not carried: set the system mailbox in the admin app, under Settings")
-				} else {
-					note("left out: " k "; not known to this install")
-				}
-			}
-			if (!signin) note("carried: no signin list, so sign-in stays open to any address, as it was")
-		}
-		function servers(b,   v, i, n, dash, key, first, last, doms, a, m, j, hit, only, shadowed, out, brand, have) {
-			v = L[start[b]]
-			sub(/^servers[ \t]*:[ \t]*/, "", v)
-			sub(/[ \t]*#.*$/, "", v)
-			if (v == "[]") return
-			if (v != "") {
-				note("left out: servers; written on one line, so its entries are not read: add them by hand")
-				return
-			}
-			# Each entry starts with a dash at the first entry'"'"'s indentation.
-			n = 0
-			dash = -1
-			for (i = start[b] + 1; i <= end[b]; i++) {
-				if (L[i] !~ /^ *-( |$)/) continue
-				if (dash < 0) dash = indent(L[i])
-				if (indent(L[i]) == dash) first_of[++n] = i
-			}
-			out = ""
-			brand = ""
-			have = 0
-			shadowed = 0
-			for (j = 1; j <= n; j++) {
-				first = first_of[j]
-				last = (j < n ? first_of[j + 1] - 1 : end[b])
-				match(L[first], /^ *- */)
-				key = RLENGTH
-				doms = entry_domains(first, last, key)
-				if (doms == "") {
-					note("left out: a servers entry whose domains can not be read; add it by hand")
-					continue
-				}
-				m = split(doms, a, " ")
-				hit = 0
-				only = 1
-				for (i = 1; i <= m; i++) {
-					if (matches(a[i], domain)) hit = 1
-					if (a[i] != domain) only = 0
-				}
-				if (hit && !have) {
-					have = 1
-					brand = entry_brand(first, last, key)
-					entry_key = key
-				}
-				if (hit && only) {
-					note("left out: the servers entry for " domain "; this install'"'"'s mail server serves it now" (brand != "" ? ", with that entry'"'"'s brand" : ""))
-					continue
-				}
-				for (i = first; i <= last; i++) out = out L[i] "\n"
-				if (hit) {
-					shadowed = 1
-					note("carried: the servers entry for " doms "; " domain " goes to this install'"'"'s mail server before it")
-				} else note("carried: the servers entry for " doms)
-			}
-			if (out == "" && brand == "") return
-			printf "\nservers:\n"
-			if (brand != "" || shadowed) {
-				key = entry_key
-				print spaces(dash) "-" spaces(key - dash - 1) "domains: [\"" domain "\"]"
-				print spaces(key) "imap: " imap
-				print spaces(key) "smtp: " smtp
-				if (sieve != "") print spaces(key) "sieve: " sieve
-				printf "%s", brand
-			}
-			printf "%s", out
-		}
-	' "$1"
-}
-
-# The webmail reaches mox's ManageSieve as it reaches IMAP and submission: plain, on loopback.
-SIEVE_YAML="  sieve: {host: \"$MAIL_HOST\", port: 4190, tls: \"none\"}"
 hosts_yaml=$(for host in $ADMIN_HOSTS; do printf '"%s", ' "$host"; done | sed 's/, $//')
 config_changed=
-yaml_written=
 if [ -f "$DIR/config/eigenpost.yaml" ]; then
 	say "eigenpost.yaml kept"
 	# A host added on this run goes into the admin app's list, the only line a re-run may change.
@@ -1895,55 +1359,10 @@ if [ -f "$DIR/config/eigenpost.yaml" ]; then
 		say "eigenpost.yaml: admin hosts now $ADMIN_HOSTS"
 	fi
 else
-	if [ -n "$MOVE_FROM" ]; then
-		# The moved webmail's operator file, merged into the install's own, then checked by the webmail
-		# itself. One it does not take falls back to the install's own file.
-		report=$DIR/config/.carried
-		{
-			install_yaml
-			[ -z "$OLD_CONFIG" ] || carry_config "$OLD_CONFIG" "$report"
-		} >"$DIR/config/eigenpost.yaml"
-		[ -n "$OLD_CONFIG" ] || say "carried: no operator file, so sign-in stays open to any address, as it was" >"$report"
-		chown 65532:65532 "$DIR/config/eigenpost.yaml"
-		chmod 400 "$DIR/config/eigenpost.yaml"
-		if checked=$(webmail_config show 2>&1); then
-			say "eigenpost.yaml: the moved webmail's operator file merged in:"
-			sed 's/^/  /' "$report"
-			if ! printf '%s\n' "$checked" | sed -n '/^signin:/{n;p;}' | grep -q '(empty'; then
-				# This install's people sign in too, beside those the old list lets in.
-				added=$(webmail_config domain-add "$DOMAIN" 2>&1) || {
-					printf '%s\n' "$added" >&2
-					die "could not add $DOMAIN to who may sign in, in $DIR/config/eigenpost.yaml; add it to signin.allow by hand"
-				}
-				say "  $DOMAIN added to who may sign in"
-			fi
-		else
-			say "eigenpost.yaml: the webmail refused the moved webmail's operator file merged in, so nothing of it"
-			say "  was carried and the install's own was written. Carry its settings by hand from"
-			say "  $OLD_CONFIG, or in the admin app. The webmail said:"
-			printf '%s\n' "$checked" | sed 's/^/  /'
-			install_yaml signin >"$DIR/config/eigenpost.yaml"
-		fi
-		rm "$report"
-	else
-		install_yaml signin >"$DIR/config/eigenpost.yaml"
-	fi
+	install_yaml signin >"$DIR/config/eigenpost.yaml"
 	chown 65532:65532 "$DIR/config/eigenpost.yaml"
 	chmod 400 "$DIR/config/eigenpost.yaml"
 	say "eigenpost.yaml written"
-	yaml_written=1
-fi
-# mox's ManageSieve, when mox offers it, goes into the bundled block after its smtp line: on a new
-# install as on a re-run after mox gained it.
-if [ -n "$SIEVE" ] && ! sed -n '/^bundled:$/,/^[^ ]/p' "$DIR/config/eigenpost.yaml" | grep -q '^  sieve:'; then
-	sed -i "/^bundled:\$/,/^[^ ]/ s|^\(  smtp: .*\)\$|\1\n$SIEVE_YAML|" "$DIR/config/eigenpost.yaml"
-	grep -qxF "$SIEVE_YAML" "$DIR/config/eigenpost.yaml" ||
-		die "could not add ManageSieve to $DIR/config/eigenpost.yaml; add this line to bundled by hand: $SIEVE_YAML"
-	chown 65532:65532 "$DIR/config/eigenpost.yaml"
-	chmod 400 "$DIR/config/eigenpost.yaml"
-	# A running webmail reads it at its restart below; a new one at its first start.
-	[ -n "$yaml_written" ] || config_changed=1
-	say "eigenpost.yaml: filters and auto-reply through mox's ManageSieve"
 fi
 
 # --- Start ----------------------------------------------------------------------------------------
@@ -1951,18 +1370,10 @@ fi
 step "Start"
 # From here the new versions may run, and change the database and mox's data.
 STARTED=1
-# The new webmail changes its database for good, and signing in with tokens deletes the stored passwords
-# one by one, so the database as it was before both is kept once.
-if [ -z "$yaml_written" ] && ! grep -q '^  identity:' "$DIR/config/eigenpost.yaml" && ! [ -s "$DIR/webmail.before-identity.dump" ]; then
-	database_up || die "the database did not start; see: $ENGINE compose -f $DIR/compose.yaml logs postgres"
-	compose exec -T postgres pg_dump -U "$DB_USER" -d "$DB_NAME" --format=custom >"$DIR/webmail.before-identity.dump.tmp" </dev/null ||
-		die "could not back up the webmail's database; nothing was upgraded"
-	mv "$DIR/webmail.before-identity.dump.tmp" "$DIR/webmail.before-identity.dump"
-	say "The webmail's database backed up to $DIR/webmail.before-identity.dump"
-fi
 compose up -d --remove-orphans
 
-# $1 what is awaited, then the command that succeeds once it is there. Two minutes at most.
+# $1 what is awaited, then the command that succeeds once it is there. Two minutes at most, or
+# EIGENPOST_START_TIMEOUT seconds: a try every two seconds.
 await() {
 	what=$1
 	shift
@@ -1976,13 +1387,11 @@ await() {
 await "mox" compose exec -T mox mox config account list
 await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
 
-# With mox's identity service the webmail trades a person's password for tokens once and keeps no
-# password. The webmail is its client eigenpost-webmail: mox.conf has a hash of the client's secret, .env
-# the secret. A traded password can't be traded back, and a mox that takes tokens only over TLS would
-# then refuse the webmail, which reaches it in plain on loopback. So the service is turned on at mox
-# first, and the webmail told of it only if mox then offers the tokens' sign-in (XOAUTH2) there. If not,
-# mox.conf goes back as it was and the webmail signs in with passwords: with the service on, mox would
-# ask a second factor of every domain added from then on, which the webmail couldn't give.
+# The webmail signs people in to mox with tokens from mox's identity service and keeps no password. It
+# is the service's client eigenpost-webmail: mox.conf has a hash of the client's secret, .env the secret.
+# The service goes on at mox first, and the webmail is told of it once mox offers the tokens' sign-in
+# (XOAUTH2) on loopback, where the webmail reaches it: the operator file must never name a client mox
+# doesn't know.
 IDENTITY_CLIENT=eigenpost-webmail
 identity_client() {
 	say "${T}${T}$IDENTITY_CLIENT:"
@@ -1991,8 +1400,7 @@ identity_client() {
 }
 # Whether every protocol the webmail uses on loopback offers XOAUTH2.
 tokens_offered() {
-	for ask in "143 a1 CAPABILITY" "587 EHLO localhost" "${SIEVE:+4190 CAPABILITY}"; do
-		[ -n "$ask" ] || continue
+	for ask in "143 a1 CAPABILITY" "587 EHLO localhost" "4190 CAPABILITY"; do
 		compose exec -T mox sh -c "(sleep 1; printf '${ask#* }\\r\\n'; sleep 1) | nc -w 5 127.0.0.1 ${ask%% *}" </dev/null 2>/dev/null |
 			grep -q XOAUTH2 || return 1
 	done
@@ -2004,16 +1412,7 @@ restart_mox() {
 yaml=$DIR/config/eigenpost.yaml
 # A run interrupted below left its copy of mox.conf: that is the file as it was.
 [ ! -f "$MOXCONF/mox.conf.identity" ] || mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf"
-bundled=$(sed -n '/^bundled:$/,/^[^ ]/p' "$yaml")
-if printf '%s\n' "$bundled" | grep -q '^  identity:'; then
-	: # On already.
-elif ! moxrun --entrypoint mox mox config describe-static 2>/dev/null | grep -q '^Identity:'; then
-	: # This mox has no identity service.
-elif grep -q '^Identity:' "$MOXCONF/mox.conf" ||
-	! printf '%s\n' "$bundled" | grep -qxF "  imap:  {host: \"$MAIL_HOST\", port: 143, tls: \"none\"}" ||
-	! printf '%s\n' "$bundled" | grep -qxF "  smtp:  {host: \"$MAIL_HOST\", port: 587, tls: \"none\"}"; then
-	say "The identity service is left as it is: mox.conf or eigenpost.yaml was changed by hand where it goes."
-else
+if ! sed -n '/^bundled:$/,/^[^ ]/p' "$yaml" | grep -q '^  identity:'; then
 	made=$(moxrun mox mox config identity client add "$IDENTITY_CLIENT" "Eigenpost webmail")
 	identity_secret=$(printf '%s\n' "$made" | sed -n 's/^[[:space:]]*\(epcs_[A-Za-z0-9_-]*\)$/\1/p')
 	identity_hash=$(printf '%s\n' "$made" | sed -n 's/^[[:space:]]*SecretHash: //p')
@@ -2021,39 +1420,29 @@ else
 	# With its owner: mox reads mox.conf as its own user, and the copy may go back.
 	cp -p "$MOXCONF/mox.conf" "$MOXCONF/mox.conf.identity"
 	{
-		say "# The webmail trades a person's password for tokens once and keeps no password."
+		say "# The webmail signs people in with tokens and keeps no password."
 		say "Identity:"
 		say "${T}Clients:"
 		identity_client
 	} >>"$MOXCONF/mox.conf"
-	tokens=
 	# A mox that doesn't come back ends only the subshell, so mox.conf still goes back below.
-	if moxrun mox mox config test >/dev/null 2>&1 && (restart_mox) && tokens_offered; then
-		tokens=1
-	fi
-	if [ -n "$tokens" ]; then
-		set_env_value EIGENPOST_IDENTITY_CLIENT_SECRET "$identity_secret" \
-			"The webmail's secret at mox's identity service; mox.conf has its hash."
-		TOKENS_TURNED_ON=1
-		cp -p "$yaml" "$yaml.before-identity"
-		# From here mox.conf stays as it is: the operator file must never name a client mox doesn't know.
-		mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf.before-identity"
-		identity_yaml="  identity: {url: \"http://$MAIL_HOST:1080/identity/\", clientId: \"$IDENTITY_CLIENT\"}"
-		sed -i "/^bundled:\$/,/^[^ ]/ s|^\(  smtp: .*\)\$|\1\n$identity_yaml|" "$yaml"
-		chown 65532:65532 "$yaml"
-		chmod 400 "$yaml"
-		# A new install has nothing to go back to.
-		[ -z "$yaml_written" ] || rm "$MOXCONF/mox.conf.before-identity" "$yaml.before-identity"
-		# Made anew, not restarted: its environment has the secret now.
-		compose up -d --no-deps --force-recreate backend >/dev/null 2>&1
-		await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
-		config_changed=
-		say "The webmail signs in to mox with tokens: mox.conf, .env and eigenpost.yaml have its client $IDENTITY_CLIENT"
-	else
+	if ! { moxrun mox mox config test >/dev/null 2>&1 && (restart_mox) && tokens_offered; }; then
 		mv "$MOXCONF/mox.conf.identity" "$MOXCONF/mox.conf"
 		restart_mox
-		say "Sign-in stays with passwords: this mox takes no tokens on loopback, where the webmail reaches it."
+		die "mox did not offer sign-in with tokens on loopback after its identity service went on; mox.conf is as it was"
 	fi
+	rm "$MOXCONF/mox.conf.identity"
+	set_env_value EIGENPOST_IDENTITY_CLIENT_SECRET "$identity_secret" \
+		"The webmail's secret at mox's identity service; mox.conf has its hash."
+	identity_yaml="  identity: {url: \"http://$MAIL_HOST:1080/identity/\", clientId: \"$IDENTITY_CLIENT\"}"
+	sed -i "/^bundled:\$/,/^[^ ]/ s|^\(  smtp: .*\)\$|\1\n$identity_yaml|" "$yaml"
+	chown 65532:65532 "$yaml"
+	chmod 400 "$yaml"
+	# Made anew, not restarted: its environment has the secret now.
+	compose up -d --no-deps --force-recreate backend >/dev/null 2>&1
+	await "the webmail" compose exec -T mox wget -q -O /dev/null http://127.0.0.1:8090/healthz
+	config_changed=
+	say "The webmail signs in to mox with tokens: mox.conf, .env and eigenpost.yaml have its client $IDENTITY_CLIENT"
 	unset made identity_secret identity_hash
 fi
 # The webmail reads its operator file at start.
@@ -2136,15 +1525,4 @@ else
 fi
 if [ -n "$SNAP" ]; then
 	say "Snapshot:       $SNAP, from before this upgrade; to go back to it: sh install.sh --rollback"
-fi
-if [ -n "$MOVE_FROM" ]; then
-	say "Moved in:       $MOVED_PEOPLE people, $MOVED_ADMINS administrators, from $MOVE_FROM (left as it was)"
-	say "Its people sign in here with the same passwords, and their mailboxes' stored passwords still open."
-	if [ "$MOVED_ADMINS" = 0 ]; then
-		say "No administrator came with it, so the admin app has nobody. Make one, with their sign-in address:"
-		say "  echo \"UPDATE users SET is_administrator = true WHERE sign_in_address = 'alice@example.com'\" |"
-		say "    $ENGINE compose -f $DIR/compose.yaml --env-file $DIR/.env exec -T postgres psql -U $DB_USER -d $DB_NAME"
-	fi
-	say "Its old address now needs a --redirect (or --forward) to https://$MAIL_HOST on a re-run, once its"
-	say "proxy is stopped. Remove its stopped stack when you no longer need it."
 fi
