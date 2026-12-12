@@ -30,6 +30,8 @@
 #   EIGENPOST_PORT25_CHECK     host[:port] the outbound port 25 check connects to
 #   EIGENPOST_START_TIMEOUT    seconds the install waits for mox and the webmail to answer (default 120),
 #                              so a test of a webmail that never starts fails in seconds
+#   EIGENPOST_FIRST_TIME_SENDER_DELAY  how long mox holds mail from a first-time sender (mox: 15s),
+#                              so a test does not wait it out on every new sender
 
 set -eu
 
@@ -40,6 +42,14 @@ MOX_UID=50025
 ACME_DIRECTORY=${EIGENPOST_ACME_DIRECTORY:-https://acme-v02.api.letsencrypt.org/directory}
 EXTRA_CA=${EIGENPOST_EXTRA_CA:-}
 PORT25_CHECK=${EIGENPOST_PORT25_CHECK:-gmail-smtp-in.l.google.com}
+FIRST_TIME_SENDER_DELAY=${EIGENPOST_FIRST_TIME_SENDER_DELAY:-}
+case $FIRST_TIME_SENDER_DELAY in
+'' | [0-9]s | [0-9][0-9]s) ;;
+*)
+	printf 'install: EIGENPOST_FIRST_TIME_SENDER_DELAY must be seconds, as 0s or 15s\n' >&2
+	exit 2
+	;;
+esac
 START_TIMEOUT=${EIGENPOST_START_TIMEOUT:-120}
 case $START_TIMEOUT in
 '' | *[!0-9]*)
@@ -1067,6 +1077,9 @@ else
 		say "${T}${T}${T}ACME: acme"
 		say "${T}${T}SMTP:"
 		say "${T}${T}${T}Enabled: true"
+		if [ -n "$FIRST_TIME_SENDER_DELAY" ]; then
+			say "${T}${T}${T}FirstTimeSenderDelay: $FIRST_TIME_SENDER_DELAY"
+		fi
 		say "${T}${T}Submissions:"
 		say "${T}${T}${T}Enabled: true"
 		say "${T}${T}IMAPS:"

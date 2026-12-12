@@ -323,6 +323,7 @@ install() {
 		-e EIGENPOST_WEBMAIL_IMAGE="$(unless_pinned "${INSTALL_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE}" webmail)" \
 		-e EIGENPOST_MOX_IMAGE="$(unless_pinned "${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" mox)" \
 		-e EIGENPOST_PORT25_CHECK="$port25" \
+		-e EIGENPOST_FIRST_TIME_SENDER_DELAY=0s \
 		"$box" sh /src/install.sh --yes "$@" >"$WORK/$box-$run.log" 2>&1 || status=$?
 	cat "$WORK/$box-$run.log"
 	[ "${status:-0}" -eq 0 ] || die "install.sh on $box failed ($status)"
