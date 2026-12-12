@@ -13,7 +13,8 @@
 # Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default eigenpost-webmail:dev;
 # `make webmail-image` builds it) and Eigenpost's mox in $MOX_IMAGE (default eigenpost-mox:sieve; `make
 # mox-image` builds it). With PINNED set (`make test-pinned`, as CI runs it), the defaults are instead the
-# images that images/Dockerfile pins, as published. Internet is needed only to pull missing images.
+# images that images/Dockerfile pins, as published. Internet is needed only to pull missing images, and
+# to build the test client (test/client) the first time.
 #
 # The simulated internet is the /24 network SIM_NET names by its first three octets (default 203.0.113,
 # a documentation range, so no address in it belongs to anyone), in the compose project SIM_PROJECT
@@ -50,8 +51,9 @@ WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-eigenpost-webmail:dev}
 MOX_IMAGE=${MOX_IMAGE:-eigenpost-mox:sieve}
 
 POSTGRES_IMAGE=$(pin postgres)
-# The client's image also runs the web site that was on the server before the install.
-SITE_IMAGE=$(sed -n 's/^    image: \(python:.*\)$/\1/p' "$TEST/compose.yaml")
+# The client's image, built from test/client, also runs the web site that was on the server before the
+# install.
+CLIENT_IMAGE=$(sed -n 's/^    image: \(eigenpost-test-client:.*\)$/\1/p' "$TEST/compose.yaml")
 
 START=$(date +%s)
 SUMMARY=
@@ -64,12 +66,12 @@ sim() { docker compose -p "$SIM_PROJECT" -f "$TEST/compose.yaml" "$@"; }
 # The client runs in one container for the whole test, each call a process in it: a container started
 # for each call took about 1.5s, and the test makes some 150 calls.
 CLIENT=$SIM_PROJECT-client
-client() { docker exec "$CLIENT" python /client.py "$@"; }
+client() { docker exec "$CLIENT" /client "$@"; }
 # The client's API calls go to host $1 instead of the webmail's.
 client_at() {
 	host=$1
 	shift
-	docker exec -e WEBMAIL_HOST="$host" "$CLIENT" python /client.py "$@"
+	docker exec -e WEBMAIL_HOST="$host" "$CLIENT" /client "$@"
 }
 elapsed() { echo $(($(date +%s) - START)); }
 log() { printf '\n[%4ss] %s\n' "$(elapsed)" "$*"; }
@@ -147,8 +149,7 @@ await_dns() {
 	done
 }
 client_has() {
-	docker exec "$CLIENT" python -c \
-		"import socket,sys; sys.exit(0 if '$2' in socket.gethostbyname_ex('$1')[2] else 1)" >/dev/null 2>&1
+	docker exec "$CLIENT" /client lookup "$1" "$2" >/dev/null 2>&1
 }
 
 # Waits until the install's mox on server $1 has nothing in its queue for $2: delivered, or never queued.
@@ -173,9 +174,9 @@ docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 || docker pull "$WEBMAIL_I
 	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../webmail, or test the pinned one with PINNED=1"
 docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 || docker pull "$MOX_IMAGE" ||
 	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../mox, or test the pinned one with PINNED=1"
-for image in "$POSTGRES_IMAGE" "$SITE_IMAGE"; do
-	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
-done
+docker image inspect "$POSTGRES_IMAGE" >/dev/null 2>&1 || docker pull "$POSTGRES_IMAGE"
+# Built every run, from the cache after the first: a change to the client is in the next run.
+sim build -q client || die "the client did not build"
 docker rm -f "$CLIENT" >/dev/null 2>&1 || log "no client left from an earlier run"
 sim --profile tools down -v --remove-orphans >/dev/null 2>&1 || log "nothing left from an earlier run"
 rm -rf "$WORK"
@@ -260,7 +261,7 @@ load_into() {
 phase "the simulated internet"
 log "Starting DNS, Pebble and two fresh servers, and saving the images for them meanwhile"
 # The images the servers load (they have no internet), saved while the servers start.
-job save-images docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$SITE_IMAGE"
+job save-images docker save -o "$WORK/images.tar" "$MOX_IMAGE" "$POSTGRES_IMAGE" "$WEBMAIL_IMAGE" "$CLIENT_IMAGE"
 sim up -d dns pebble server outside
 # The client, in the background for the whole run: its calls are processes in it.
 sim run -d --name "$CLIENT" --entrypoint tail client -f /dev/null >/dev/null 2>&1 || die "the client did not start"
@@ -287,7 +288,7 @@ phase "fresh installs and setup"
 log "Starting the web site already on the server under test"
 # As an existing webmail is in production: a container listening on the server's loopback only.
 sim exec -T server docker run -d --name existing-site --network host --restart unless-stopped \
-	-v /src/test/site.py:/site.py:ro "$SITE_IMAGE" python /site.py 8888 >/dev/null
+	"$CLIENT_IMAGE" /client serve-site 8888 >/dev/null
 tries=0
 until sim exec -T server wget -q -O /dev/null http://127.0.0.1:8888/; do
 	tries=$((tries + 1))
