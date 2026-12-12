@@ -759,11 +759,11 @@ check_site() {
 	esac
 }
 
-# The admin app's hosts mox serves, those set in the admin app among them. imapio-admin-<host> is the
-# handlers' stored name, kept from before the rename to Eigenpost: the webmail finds them by it.
+# The admin app's hosts mox serves, those set in the admin app among them. The webmail finds their
+# handlers by the name eigenpost-admin-<host>.
 CONF_ADMIN_HOSTS=
 if [ -f "$DOMAINS_CONF" ]; then
-	CONF_ADMIN_HOSTS=$(sed -n 's/^[[:space:]]*LogName: imapio-admin-//p' "$DOMAINS_CONF" | tr '\n' ' ')
+	CONF_ADMIN_HOSTS=$(sed -n 's/^[[:space:]]*LogName: eigenpost-admin-//p' "$DOMAINS_CONF" | tr '\n' ' ')
 fi
 
 # The sites of earlier runs, then the flags': a host given again takes its new URL.
@@ -1202,19 +1202,18 @@ else
 		say "# apart by host; mox answers ACME, MTA-STS and autoconfig itself, before these handlers."
 		say "# Handlers named site-<host> are the other web sites, from sites.conf."
 		say "WebHandlers:"
-		# imapio is the handler's stored name, kept from before the rename to Eigenpost: the webmail
-		# copies this handler for the admin hosts it adds.
-		web_handler "$MAIL_HOST" imapio
+		# The webmail copies this handler, named eigenpost, for the admin hosts it adds.
+		web_handler "$MAIL_HOST" eigenpost
 	} >"$MOXCONF/domains.conf"
 	say "domains.conf written"
 fi
 # Admin hosts get their handlers here, on the first run as on later ones that add a host. A new one
-# goes first in the list; mox reloads domains.conf when it changes. imapio-admin-<host> is the stored
-# name from before the rename to Eigenpost, which the webmail also gives the handlers it adds.
+# goes first in the list; mox reloads domains.conf when it changes. eigenpost-admin-<host> is the
+# name the webmail also gives the handlers it adds.
 for host in $ADMIN_HOSTS; do
-	grep -qF "LogName: imapio-admin-$host" "$MOXCONF/domains.conf" && continue
+	grep -qF "LogName: eigenpost-admin-$host" "$MOXCONF/domains.conf" && continue
 	grep -q '^WebHandlers:$' "$MOXCONF/domains.conf" || say "WebHandlers:" >>"$MOXCONF/domains.conf"
-	web_handler "$host" "imapio-admin-$host" >"$MOXCONF/handler.tmp"
+	web_handler "$host" "eigenpost-admin-$host" >"$MOXCONF/handler.tmp"
 	sed -i "/^WebHandlers:\$/r $MOXCONF/handler.tmp" "$MOXCONF/domains.conf"
 	rm "$MOXCONF/handler.tmp"
 	say "admin host $host added to mox"
@@ -1500,7 +1499,7 @@ esac
 
 # The admin app's hosts as mox serves them: the install's, and those set in the admin app since, by
 # their handlers' stored name.
-WEB_ADMIN_HOSTS=$(sed -n 's/^[[:space:]]*LogName: imapio-admin-//p' "$MOXCONF/domains.conf" | tr '\n' ' ')
+WEB_ADMIN_HOSTS=$(sed -n 's/^[[:space:]]*LogName: eigenpost-admin-//p' "$MOXCONF/domains.conf" | tr '\n' ' ')
 
 # --- What to do next ------------------------------------------------------------------------------
 

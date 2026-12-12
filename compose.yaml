@@ -5,8 +5,6 @@
 # message comes from decides spam checks and SPF), and on the host's network the webmail and the
 # database can listen on the loopback interface alone, where mox's private side is too. Nothing but mox
 # listens on a public address.
-# An install made before the rename keeps the project name imapio: install.sh writes
-# COMPOSE_PROJECT_NAME=imapio into its .env, which wins over this name.
 name: eigenpost
 
 # Docker keeps logs forever by default, which fills a small server's disk.
@@ -28,7 +26,6 @@ services:
     image: ${POSTGRES_IMAGE}
     network_mode: host
     command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=5432"]
-    # The database and its user are eigenpost on a new install; one made before the rename keeps imapio.
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-eigenpost}
       POSTGRES_DB: ${POSTGRES_DB:-eigenpost}
