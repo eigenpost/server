@@ -124,14 +124,17 @@ trap 'exit 130' INT TERM
 
 SERIAL=1
 
-# Writes zone $1 from its records file, with a new serial so CoreDNS reloads it.
+# Writes zone $1 from its records file, with a new serial so CoreDNS reloads it. Written aside and
+# renamed into place: CoreDNS reads the file every second, and one read halfway through a write loaded
+# the new serial without the records after it, and never reloaded the same serial.
 write_zone() {
 	SERIAL=$((SERIAL + 1))
 	{
 		printf '%s %s.\n%s 60\n' "\$ORIGIN" "$1" "\$TTL"
 		printf '@ IN SOA ns.sim. hostmaster.sim. %s 60 60 600 60\n@ IN NS ns.sim.\n' "$SERIAL"
 		cat "$WORK/zones/$1.records"
-	} >"$WORK/zones/db.$1"
+	} >"$WORK/zones/db.$1.tmp"
+	mv "$WORK/zones/db.$1.tmp" "$WORK/zones/db.$1"
 }
 
 # Waits until the DNS answers $2 for name $1 (a dig through the client's resolver).
