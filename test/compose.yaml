@@ -1,15 +1,18 @@
 # The simulated internet: a DNS server, a certificate authority, three fresh servers and a mail client,
 # alone on a private network. Nothing here reaches the real internet once the images are present.
-# test/run.sh drives it; test/work/ holds what it generates and is shared with the containers.
+# test/run.sh drives it; the folder in SIM_WORK (test/work/<project>) holds what it generates and is
+# shared with the containers.
 #
-# 192.0.2.0/24 is the documentation range, so no address here belongs to anyone.
+# SIM_NET is the network's first three octets, a documentation range (203.0.113 unless set), so no
+# address here belongs to anyone. Two runs side by side each take their own SIM_NET, compose project and
+# SIM_WORK; run.sh sets all three, and the defaults below only serve a compose command typed by hand.
 name: eigenpost-sim
 
 networks:
   sim:
     ipam:
       config:
-        - subnet: 192.0.2.0/24
+        - subnet: ${SIM_NET:-203.0.113}.0/24
 
 x-server: &server
   # A fresh server with nothing but a container engine, as a host provider hands one over. It runs
@@ -22,8 +25,8 @@ x-server: &server
   command: ["--host=unix:///var/run/docker.sock"]
   volumes:
     - ..:/src:ro
-    - ./work:/work
-    - ./resolv.conf:/etc/resolv.conf:ro
+    - ${SIM_WORK:-./work/eigenpost-sim}:/work
+    - ${SIM_WORK:-./work/eigenpost-sim}/resolv.conf:/etc/resolv.conf:ro
 
 services:
   # Holds the zones: run.sh writes the records install.sh prints, and the file plugin reloads them.
@@ -31,15 +34,16 @@ services:
     image: coredns/coredns:1.11.3
     command: ["-conf", "/zones/Corefile"]
     volumes:
-      - ./work/zones:/zones:ro
+      - ${SIM_WORK:-./work/eigenpost-sim}/zones:/zones:ro
     networks:
-      sim: {ipv4_address: 192.0.2.53}
+      sim:
+        ipv4_address: ${SIM_NET:-203.0.113}.53
 
   # Let's Encrypt's test CA. It looks names up in the zones above and validates on ports 80 and 443,
   # as the real one does.
   pebble:
     image: ghcr.io/letsencrypt/pebble:2.6.0
-    command: ["-config", "/etc/pebble/config.json", "-dnsserver", "192.0.2.53:53"]
+    command: ["-config", "/etc/pebble/config.json", "-dnsserver", "${SIM_NET:-203.0.113}.53:53"]
     environment:
       # No random waits or refused nonces: they test ACME clients, not installs.
       PEBBLE_VA_NOSLEEP: "1"
@@ -47,21 +51,24 @@ services:
     volumes:
       - ./pebble.json:/etc/pebble/config.json:ro
     networks:
-      sim: {ipv4_address: 192.0.2.40}
+      sim:
+        ipv4_address: ${SIM_NET:-203.0.113}.40
 
   # example.com, the install under test.
   server:
     <<: *server
     hostname: server
     networks:
-      sim: {ipv4_address: 192.0.2.10}
+      sim:
+        ipv4_address: ${SIM_NET:-203.0.113}.10
 
   # example.org, someone else's mail server: the same install, for mail out and back.
   outside:
     <<: *server
     hostname: outside
     networks:
-      sim: {ipv4_address: 192.0.2.20}
+      sim:
+        ipv4_address: ${SIM_NET:-203.0.113}.20
 
   # A server already running the webmail on its own, from before the rename to Eigenpost, with the
   # mailboxes of the other two, which moves into a new install of example.net with --webmail-from.
@@ -69,7 +76,8 @@ services:
     <<: *server
     hostname: moved
     networks:
-      sim: {ipv4_address: 192.0.2.30}
+      sim:
+        ipv4_address: ${SIM_NET:-203.0.113}.30
 
   # A person's mail program and browser, out on the network.
   client:
@@ -80,7 +88,7 @@ services:
       WEBMAIL_HOST: mail.example.com
     volumes:
       - ./client.py:/client.py:ro
-      - ./work:/work
-      - ./resolv.conf:/etc/resolv.conf:ro
+      - ${SIM_WORK:-./work/eigenpost-sim}:/work
+      - ${SIM_WORK:-./work/eigenpost-sim}/resolv.conf:/etc/resolv.conf:ro
     entrypoint: ["python", "/client.py"]
     networks: [sim]

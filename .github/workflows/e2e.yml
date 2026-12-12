@@ -1,0 +1,32 @@
+# The install end to end (make test-pinned) with the images images/Dockerfile pins, pulled as published:
+# what an operator's server gets. It runs on every pull request, unfiltered, since main's protection
+# requires it and a required check that skips a pull request would hold it forever; on every push to main;
+# and once a week, so a published image that changed under a tag, or an outside service the test pulls
+# from, shows up before the next release does. It has its own workflow so the quick lint in ci.yml
+# answers first.
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays, early morning UTC, off the hour when scheduled runs pile up.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request makes the running test's answer moot.
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: make test-pinned

@@ -18,9 +18,9 @@
 #   --redirect www.example.com=https://example.org/       redirected elsewhere
 # They are kept in sites.conf in the install folder; a re-run keeps them and adds the ones it is given.
 #
-# Running it again upgrades: it pulls the versions this script pins and restarts, and keeps every file it
-# generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a re-run is
-# added to the ones already there.
+# Running it again upgrades: it pulls the versions images/Dockerfile pins and restarts, and keeps every
+# file it generated before, so mailboxes, mail, users and settings stay. An --admin-host given on a
+# re-run is added to the ones already there.
 #
 # A server that already runs Eigenpost's webmail on its own (its compose folder with .env.prod, keys/
 # and config/), also one from before the rename when it was Imapio, moves into a new install with
@@ -36,16 +36,6 @@
 #   EIGENPOST_PORT25_CHECK     host[:port] the outbound port 25 check connects to
 
 set -eu
-
-# The versions this bundle runs. Changing them here and re-running is the upgrade. mox is Eigenpost's
-# build of v0.0.15, with Sieve, ManageSieve, calendars and the identity service; a mox that offers
-# ManageSieve gets it enabled, and the webmail's filters and auto-reply with it, and one that offers the
-# identity service signs the webmail's people in with tokens. The two go together: 0.12 of the webmail
-# is made for this mox.
-MOX_IMAGE_PIN=ghcr.io/eigenpost/mox:v0.0.15-eigenpost.3
-# 0.7.0 was the first under the name Eigenpost, the first to read EIGENPOST_ names.
-WEBMAIL_IMAGE_PIN=ghcr.io/eigenpost/webmail:0.12.1
-POSTGRES_IMAGE_PIN=postgres:16.6-alpine
 
 # mox drops root after binding its ports; this numeric user owns its files. A number, so the host needs
 # no matching account.
@@ -169,6 +159,21 @@ fi
 
 SRC=$(cd "$(dirname "$0")" && pwd)
 [ -f "$SRC/compose.yaml" ] || die "compose.yaml must sit beside install.sh"
+
+# The versions this bundle runs are pinned in images/Dockerfile, one FROM line per image, so that
+# Dependabot finds them and proposes newer releases; nothing builds it. Changing them there and
+# re-running is the upgrade.
+PINS=$SRC/images/Dockerfile
+[ -f "$PINS" ] || die "images/Dockerfile must sit beside install.sh: it pins the versions to run"
+# The image of the FROM line named $1 (its "AS" name), which must appear exactly once.
+pin() {
+	[ "$(grep -c "^FROM [^ ]* AS $1\$" "$PINS")" = 1 ] ||
+		die "images/Dockerfile must pin the $1 image once, as: FROM <image>:<tag> AS $1"
+	sed -n "s/^FROM \([^ ]*\) AS $1\$/\1/p" "$PINS"
+}
+MOX_IMAGE_PIN=$(pin mox)
+WEBMAIL_IMAGE_PIN=$(pin webmail)
+POSTGRES_IMAGE_PIN=$(pin postgres)
 
 # --- The container engine -------------------------------------------------------------------------
 

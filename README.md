@@ -5,11 +5,18 @@ One script that turns a fresh Linux server into a mail server with Eigenpost's w
 
 ## Install
 
-On a server with a public address, Docker (or rootful Podman) and a domain you control, as root:
+On a server with a public address, Docker (or rootful Podman) and a domain you control, as root, from
+the [latest release](https://github.com/eigenpost/server/releases/latest):
 
 ```sh
+curl -fLO https://github.com/eigenpost/server/releases/latest/download/eigenpost-server.tar.gz
+tar -xzf eigenpost-server.tar.gz
+cd eigenpost-server
 sh install.sh
 ```
+
+Always a release, never `main`: a release has passed the install test with the images it pins, which its
+notes name. `main` is where changes land on their way to the next one.
 
 It asks two things, the mail domain and the mail server's host name (`mail.<domain>` by default), or
 takes them as flags (`--domain`, `--mail-host`, `--yes`; see `sh install.sh --help`). Everything goes
@@ -129,8 +136,19 @@ Stated plainly:
 
 ## Upgrade
 
-Run `install.sh` again from a newer release. It asks nothing, pulls the versions that release pins and
-restarts; every file it generated before stays as it is (`sites.conf` changes only when sites are given), except that a mox that now offers ManageSieve
+Run `install.sh` again from a newer release, unpacked in a fresh folder (with `--dir` if the install is not in
+`/opt/eigenpost`):
+
+```sh
+rm -rf eigenpost-server eigenpost-server.tar.gz
+curl -fLO https://github.com/eigenpost/server/releases/latest/download/eigenpost-server.tar.gz
+tar -xzf eigenpost-server.tar.gz
+cd eigenpost-server
+sh install.sh
+```
+
+It asks nothing, pulls the versions that release pins (in `images/Dockerfile`, which has to sit beside it,
+as `compose.yaml` does; the release's notes name them) and restarts; every file it generated before stays as it is (`sites.conf` changes only when sites are given), except that a mox that now offers ManageSieve
 or the identity service gets it turned on in `mox.conf` and the webmail's `bundled` block. It prints the records again, the admin app's
 addresses among them, and, once setup is finished, no code. On an unattended install, `--admin-host`
 on a re-run adds a host to those already there.
@@ -227,7 +245,28 @@ webmail started, the old records back) is timed until mail is delivered at Stalw
 webmail image built from the webmail's current branch, `make webmail-image WEBMAIL_SRC=../webmail`, and
 Eigenpost's mox, `make mox-image MOX_SRC=../mox` (`eigenpost-mox:sieve`).
 
+`make test-pinned` runs the same test with the images `images/Dockerfile` pins, pulled as published, and
+lets `install.sh` pick them from that file itself. CI runs it on every pull request, every push to main
+and once a week, and main's protection requires it. The pins sit in a Dockerfile, which nothing builds,
+so that Dependabot opens a pull request when a newer image is published and the test runs it first.
+
+The simulated internet is the network `SIM_NET` names by its first three octets, `203.0.113` (a
+documentation range) unless set, in the compose project `SIM_PROJECT` (`eigenpost-sim`), with its files
+in `test/work/<project>`. A host whose Docker already has a network on that range needs another
+(`SIM_NET=198.51.100 make test`); two runs go side by side with a different `SIM_NET` and `SIM_PROJECT`
+each.
+
 `make lint` runs shellcheck.
+
+### Releases
+
+A version tag on a commit of main, `vMAJOR.MINOR.PATCH`, publishes a release (`.github/workflows/release.yml`):
+shellcheck once more, then the release with `eigenpost-server.tar.gz` (the same files as the source
+archive, under a name that stays the same, so the latest has a stable address) and notes naming the
+pinned images. The version is the installer's own, not any image's, since one release pins several:
+MAJOR when an upgrade needs the operator to do something by hand first (as for 0.12 above), MINOR for new
+pins or features, PATCH for fixes. A bad release is marked broken in its notes and followed by a fixed
+one; releases and published images are never changed or removed.
 
 ## Decisions
 
@@ -349,7 +388,7 @@ to mox in plain over loopback.
 
 ### mox with Sieve
 
-`MOX_IMAGE_PIN` is Eigenpost's build of mox (`ghcr.io/eigenpost/mox`), published from the fork's
+The mox `images/Dockerfile` pins is Eigenpost's build of mox (`ghcr.io/eigenpost/mox`), published from the fork's
 `v*-eigenpost*` tags; `EIGENPOST_MOX_IMAGE` runs another image, such as upstream's. The install asks the image whether it knows a ManageSieve listener
 (`mox config describe-static`) and only then writes one, since upstream mox refuses a `mox.conf` naming
 it. With it, the webmail's `bundled.sieve` names the loopback listener, and the webmail's filters and

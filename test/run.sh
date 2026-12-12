@@ -25,21 +25,47 @@
 #
 # Needs Docker with the compose plugin, the webmail image in $WEBMAIL_IMAGE (default eigenpost-webmail:dev;
 # `make webmail-image` builds it) and Eigenpost's mox in $MOX_IMAGE (default eigenpost-mox:sieve; `make
-# mox-image` builds it). Internet is needed only to pull missing images. The old webmail is
-# $OLD_WEBMAIL_IMAGE, a release from before the rename that reads the old IMAPIO_ names; the current
-# webmail reads only the new ones, so it can't stand in.
+# mox-image` builds it). With PINNED set (`make test-pinned`, as CI runs it), the defaults are instead the
+# images that images/Dockerfile pins, as published. Internet is needed only to pull missing images. The
+# old webmail is $OLD_WEBMAIL_IMAGE, a release from before the rename that reads the old IMAPIO_ names;
+# the current webmail reads only the new ones, so it can't stand in.
+#
+# The simulated internet is the /24 network SIM_NET names by its first three octets (default 203.0.113,
+# a documentation range, so no address in it belongs to anyone), in the compose project SIM_PROJECT
+# (default eigenpost-sim), with its files in test/work/<project>. Two runs go side by side with a
+# different SIM_NET and SIM_PROJECT each; SIM_NET must not overlap a Docker network already on the host.
 
 set -eu
 
 TEST=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$TEST")
-WORK=$TEST/work
+SIM_NET=${SIM_NET:-203.0.113}
+SIM_PROJECT=${SIM_PROJECT:-eigenpost-sim}
+printf '%s' "$SIM_NET" | grep -Eqx '([0-9]{1,3}\.){2}[0-9]{1,3}' || {
+	echo "SIM_NET must be a network's first three octets, such as 203.0.113" >&2
+	exit 2
+}
+printf '%s' "$SIM_PROJECT" | grep -Eqx '[a-z0-9][a-z0-9_-]*' || {
+	echo "SIM_PROJECT must be a compose project name: lowercase letters, digits, - and _" >&2
+	exit 2
+}
+# The zone that holds the network's reverse DNS: its octets backwards.
+REVERSE_ZONE=$(printf '%s' "$SIM_NET" | awk -F. '{ print $3 "." $2 "." $1 ".in-addr.arpa" }')
+WORK=$TEST/work/$SIM_PROJECT
+# test/compose.yaml reads both.
+SIM_WORK=$WORK
+export SIM_NET SIM_WORK
+# The image install.sh pins under the name $1.
+pin() { sed -n "s/^FROM \([^ ]*\) AS $1\$/\1/p" "$ROOT/images/Dockerfile"; }
+if [ -n "${PINNED:-}" ]; then
+	WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-$(pin webmail)}
+	MOX_IMAGE=${MOX_IMAGE:-$(pin mox)}
+fi
 WEBMAIL_IMAGE=${WEBMAIL_IMAGE:-eigenpost-webmail:dev}
 MOX_IMAGE=${MOX_IMAGE:-eigenpost-mox:sieve}
 # Releases from before the rename moved to ghcr.io/eigenpost/webmail under their old tags.
 OLD_WEBMAIL_IMAGE=${OLD_WEBMAIL_IMAGE:-ghcr.io/eigenpost/webmail:0.5.0}
 
-pin() { sed -n "s/^$1=//p" "$ROOT/install.sh"; }
 # Installs made before the pin moved to Eigenpost's mox ran upstream's; one server starts on it to prove
 # the move.
 UPSTREAM_MOX_IMAGE=r.xmox.nl/mox:v0.0.15
@@ -49,7 +75,7 @@ PREVIOUS_WEBMAIL_IMAGE=ghcr.io/eigenpost/webmail:0.8.0
 # Set to nothing for a mox that takes the webmail's sign-in tokens over TLS only: the install must then
 # leave its identity service off, everywhere, and people sign in with passwords.
 TOKENS=${TOKENS-1}
-POSTGRES_IMAGE=$(pin POSTGRES_IMAGE_PIN)
+POSTGRES_IMAGE=$(pin postgres)
 # The client's image also runs the web site that was on the server before the install.
 SITE_IMAGE=$(sed -n 's/^    image: \(python:.*\)$/\1/p' "$TEST/compose.yaml")
 # The moved server's old mail server, and the proxy in front of its web sites, as in production.
@@ -59,7 +85,7 @@ PROXY_IMAGE=caddy:2.10.2-alpine
 START=$(date +%s)
 SUMMARY=
 
-sim() { docker compose -f "$TEST/compose.yaml" "$@"; }
+sim() { docker compose -p "$SIM_PROJECT" -f "$TEST/compose.yaml" "$@"; }
 client() { sim run --rm -T client "$@"; }
 # The client's API calls go to host $1 instead of the webmail's.
 client_at() {
@@ -87,10 +113,11 @@ cleanup() {
 			log "no install logs to show"
 	fi
 	if [ -n "${KEEP:-}" ]; then
-		log "KEEP is set: the simulation is still running (docker compose -f $TEST/compose.yaml down -v)"
+		log "KEEP is set: the simulation is still running (SIM_NET=$SIM_NET SIM_WORK=$WORK docker compose -p $SIM_PROJECT -f $TEST/compose.yaml --profile tools down -v)"
 	else
 		log "Teardown"
-		sim --profile tools down -v --remove-orphans || log "teardown failed; run: docker compose -f $TEST/compose.yaml down -v"
+		sim --profile tools down -v --remove-orphans ||
+			log "teardown failed; run: SIM_NET=$SIM_NET SIM_WORK=$WORK docker compose -p $SIM_PROJECT -f $TEST/compose.yaml --profile tools down -v"
 		rm -rf "$WORK"
 	fi
 	printf '\n%s' "$SUMMARY"
@@ -136,10 +163,10 @@ client_has() {
 
 log "Preflight"
 docker compose version >/dev/null || die "docker compose is needed"
-docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 ||
-	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../webmail"
-docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 ||
-	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../mox"
+docker image inspect "$WEBMAIL_IMAGE" >/dev/null 2>&1 || docker pull "$WEBMAIL_IMAGE" ||
+	die "no $WEBMAIL_IMAGE image; build it with: make webmail-image WEBMAIL_SRC=../webmail, or test the pinned one with PINNED=1"
+docker image inspect "$MOX_IMAGE" >/dev/null 2>&1 || docker pull "$MOX_IMAGE" ||
+	die "no $MOX_IMAGE image; build it with: make mox-image MOX_SRC=../mox, or test the pinned one with PINNED=1"
 for image in "$UPSTREAM_MOX_IMAGE" "$PREVIOUS_MOX_IMAGE" "$PREVIOUS_WEBMAIL_IMAGE" "$POSTGRES_IMAGE" "$SITE_IMAGE" "$STALWART_IMAGE" "$PROXY_IMAGE"; do
 	docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
@@ -150,8 +177,11 @@ docker image inspect "$OLD_WEBMAIL_IMAGE" >/dev/null 2>&1 || docker pull "$OLD_W
 sim --profile tools down -v --remove-orphans >/dev/null 2>&1 || log "nothing left from an earlier run"
 rm -rf "$WORK"
 mkdir -p "$WORK/zones"
+# The simulated internet's only resolver. Docker's own would answer reverse lookups for container
+# addresses with container names, hiding the PTR records the test sets.
+printf 'nameserver %s.53\n' "$SIM_NET" >"$WORK/resolv.conf"
 
-cat >"$WORK/zones/Corefile" <<'EOF'
+cat >"$WORK/zones/Corefile" <<EOF
 example.com {
 	file /zones/db.example.com {
 		reload 1s
@@ -172,12 +202,12 @@ example.net {
 }
 . {
 	hosts {
-		192.0.2.40 pebble
+		$SIM_NET.40 pebble
 	}
 	errors
 }
-2.0.192.in-addr.arpa {
-	file /zones/db.2.0.192.in-addr.arpa {
+$REVERSE_ZONE {
+	file /zones/db.$REVERSE_ZONE {
 		reload 1s
 	}
 	errors
@@ -185,12 +215,12 @@ example.net {
 EOF
 # Before the install, as an operator would: the mail hosts have names, and their providers have set
 # reverse DNS.
-printf 'mail IN A 192.0.2.10\n' >"$WORK/zones/example.com.records"
-printf 'mail IN A 192.0.2.20\n' >"$WORK/zones/example.org.records"
+printf 'mail IN A %s.10\n' "$SIM_NET" >"$WORK/zones/example.com.records"
+printf 'mail IN A %s.20\n' "$SIM_NET" >"$WORK/zones/example.org.records"
 # Another domain, a client's own, holding an admin host and nothing else until the install's records.
 : >"$WORK/zones/example.net.records"
-printf '10 IN PTR mail.example.com.\n20 IN PTR mail.example.org.\n30 IN PTR mail.example.net.\n' >"$WORK/zones/2.0.192.in-addr.arpa.records"
-for zone in example.com example.org example.net 2.0.192.in-addr.arpa; do write_zone "$zone"; done
+printf '10 IN PTR mail.example.com.\n20 IN PTR mail.example.org.\n30 IN PTR mail.example.net.\n' >"$WORK/zones/$REVERSE_ZONE.records"
+for zone in example.com example.org example.net "$REVERSE_ZONE"; do write_zone "$zone"; done
 
 # --- The simulated internet -----------------------------------------------------------------------
 
@@ -204,7 +234,7 @@ for box in server outside moved; do
 		sleep 1
 	done
 done
-await_dns mail.example.com 192.0.2.10
+await_dns mail.example.com "$SIM_NET.10"
 pass "simulated internet up"
 
 log "Loading the images into the servers (they have no internet)"
@@ -241,6 +271,10 @@ pass "test CA trusted"
 
 # --- 1. Install from nothing ----------------------------------------------------------------------
 
+# Image $1, or nothing when it is the one install.sh pins as $2: install.sh then picks it from its own pins
+# file, which proves it reads them (the servers have no internet, so a wrong one fails to start).
+unless_pinned() { [ "$1" = "$(pin "$2")" ] || printf '%s' "$1"; }
+
 # Runs install.sh on server $1, with the remaining arguments, and keeps its output in work/$1-$2.log.
 # It runs the images in $INSTALL_MOX_IMAGE and $INSTALL_WEBMAIL_IMAGE, the ones under test unless set.
 install() {
@@ -252,8 +286,8 @@ install() {
 	sim exec -T \
 		-e EIGENPOST_ACME_DIRECTORY=https://pebble:14000/dir \
 		-e EIGENPOST_EXTRA_CA=/work/ca.pem \
-		-e EIGENPOST_WEBMAIL_IMAGE="${INSTALL_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE}" \
-		-e EIGENPOST_MOX_IMAGE="${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" \
+		-e EIGENPOST_WEBMAIL_IMAGE="$(unless_pinned "${INSTALL_WEBMAIL_IMAGE:-$WEBMAIL_IMAGE}" webmail)" \
+		-e EIGENPOST_MOX_IMAGE="$(unless_pinned "${INSTALL_MOX_IMAGE:-$MOX_IMAGE}" mox)" \
 		-e EIGENPOST_PORT25_CHECK="$port25" \
 		"$box" sh /src/install.sh --yes "$@" >"$WORK/$box-$run.log" 2>&1 || status=$?
 	cat "$WORK/$box-$run.log"
@@ -312,7 +346,7 @@ add_record() {
 }
 
 log "Installing example.org on the outside server, unattended, with upstream mox"
-INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside 1 192.0.2.10 --domain example.org --admin bob@example.org \
+INSTALL_MOX_IMAGE=$UPSTREAM_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside 1 "$SIM_NET.10" --domain example.org --admin bob@example.org \
 	--redirect www.example.org=https://example.net/
 sim exec -T outside sh -c '! grep -q ManageSieve: /opt/eigenpost/mox/config/mox.conf && ! grep -q "^  sieve:" /opt/eigenpost/config/eigenpost.yaml' ||
 	die "ManageSieve configured for a mox without it"
@@ -332,10 +366,10 @@ sim exec -T server sh -c '! test -e /opt/eigenpost' || die "a refused install wr
 pass "sites on the mail host, with a URL other than http or https, or on mox's admin port refused before anything is written"
 
 log "Installing example.com on the server under test, with its domain and the sites already there"
-install server 1 192.0.2.20 --domain example.com \
+install server 1 "$SIM_NET.20" --domain example.com \
 	--forward webmail.example.net=http://127.0.0.1:8888 --redirect www.example.com=https://example.org/
 grep -q 'Outbound port 25: open' "$WORK/server-1.log" || die "the open port 25 was not found"
-grep -q 'Reverse DNS of 192.0.2.10: mail.example.com (matches)' "$WORK/server-1.log" || die "reverse DNS not checked"
+grep -qF "Reverse DNS of $SIM_NET.10: mail.example.com (matches)" "$WORK/server-1.log" || die "reverse DNS not checked"
 SETUP_CODE=$(setup_code "$WORK/server-1.log")
 [ -n "$SETUP_CODE" ] || die "no setup link printed"
 [ -z "$(password "$WORK/server-1.log")" ] || die "a password was printed without --admin"
@@ -359,9 +393,9 @@ set_server_records "$WORK/server-1.log"
 records "$WORK/outside-1.log" >"$WORK/zones/example.org.records"
 grep -q '_domainkey.example.com.' "$WORK/zones/example.com.records" || die "no DKIM record printed"
 write_zone example.org
-await_dns mta-sts.example.com 192.0.2.10
-await_dns admin.example.org 192.0.2.20
-await_dns mta-sts.example.org 192.0.2.20
+await_dns mta-sts.example.com "$SIM_NET.10"
+await_dns admin.example.org "$SIM_NET.20"
+await_dns mta-sts.example.org "$SIM_NET.20"
 pass "records from mox set in DNS"
 
 log "Waiting for certificates from Pebble"
@@ -404,10 +438,10 @@ client setup-step "done"
 pass "setup refused without the code; code, bundled server, first administrator, sign-in and admin hosts set; saving the hosts ends setup"
 
 log "The admin hosts set in setup get their records, certificates and the admin app"
-add_record admin.example.com 192.0.2.10 example.com
-add_record manage.example.net 192.0.2.10 example.net
-await_dns admin.example.com 192.0.2.10
-await_dns manage.example.net 192.0.2.10
+add_record admin.example.com "$SIM_NET.10" example.com
+add_record manage.example.net "$SIM_NET.10" example.net
+await_dns admin.example.com "$SIM_NET.10"
+await_dns manage.example.net "$SIM_NET.10"
 client wait-https https://admin.example.com/healthz https://manage.example.net/healthz
 client title https://admin.example.com/ "Eigenpost administration"
 client title https://manage.example.net/ "Eigenpost administration"
@@ -499,7 +533,7 @@ fingerprint() { sim exec -T server sh -c "cd /opt/eigenpost && sha256sum $GENERA
 
 log "Running the install again (the upgrade)"
 fingerprint >"$WORK/before.sum"
-install server 2 192.0.2.20
+install server 2 "$SIM_NET.20"
 fingerprint >"$WORK/after.sum"
 diff "$WORK/before.sum" "$WORK/after.sum" || die "the upgrade rewrote generated files"
 ! grep -q 'setup?code=' "$WORK/server-2.log" || die "the upgrade printed a setup code after setup"
@@ -511,7 +545,7 @@ pass "upgrade kept every generated file, sites.conf among them; no setup code pr
 
 # The upgrade's records include the admin hosts set in the admin app, so setting them keeps them.
 set_server_records "$WORK/server-2.log"
-await_dns manage.example.net 192.0.2.10
+await_dns manage.example.net "$SIM_NET.10"
 TOKEN=$(client_at manage.example.net login admin@example.com "$ADMIN_PASSWORD")
 client_at manage.example.net mailboxes "$TOKEN" example.com | grep -qx alice@example.com ||
 	die "alice is gone after the upgrade"
@@ -521,7 +555,7 @@ client site https://webmail.example.net/ "existing site"
 pass "after the upgrade: administrator still administrator, alice and her mail still there, the site still forwarded"
 
 log "The outside server's install with the previous release's webmail and mox"
-INSTALL_MOX_IMAGE=$PREVIOUS_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside previous 192.0.2.10
+INSTALL_MOX_IMAGE=$PREVIOUS_MOX_IMAGE INSTALL_WEBMAIL_IMAGE=$PREVIOUS_WEBMAIL_IMAGE install outside previous "$SIM_NET.10"
 sim exec -T outside sh -c 'grep -q "ManageSieve:" /opt/eigenpost/mox/config/mox.conf && grep -q "^  sieve:.*none" /opt/eigenpost/config/eigenpost.yaml' ||
 	die "the move to a mox with ManageSieve did not turn it on"
 sim exec -T outside sh -c '! grep -q "^Identity:" /opt/eigenpost/mox/config/mox.conf' ||
@@ -574,7 +608,7 @@ sim exec -T outside sh -c '! test -e /opt/eigenpost && grep -q "^IMAPIO_DOMAIN="
 pass "a site on an admin host refused, given before or with the host, on an install from before the rename"
 
 log "Running the unattended install again with one more admin host and sites, now with the webmail and mox under test, on the install from before the rename"
-install outside 2 192.0.2.10 --admin-host console.example.org \
+install outside 2 "$SIM_NET.10" --admin-host console.example.org \
 	--redirect www.example.org=https://example.net/welcome --redirect old.example.org=https://example.org/
 sim exec -T outside sh -s <<'EOF' || die "the re-run did not take the install from before the rename to the new names, keeping its database and project"
 set -e
@@ -619,7 +653,7 @@ sim exec -T outside grep -qF '"console.example.org"' /opt/imapio/config/eigenpos
 grep -q '^Password: *unchanged' "$WORK/outside-2.log" || die "adding an admin host changed the password"
 records "$WORK/outside-2.log" >"$WORK/zones/example.org.records"
 write_zone example.org
-await_dns console.example.org 192.0.2.20
+await_dns console.example.org "$SIM_NET.20"
 client wait-https https://console.example.org/healthz
 client title https://console.example.org/ "Eigenpost administration"
 client title https://admin.example.org/ "Eigenpost administration"
@@ -629,7 +663,7 @@ client_at mail.example.org filters-available "$(client_at mail.example.org login
 pass "the re-run with Eigenpost's mox turned ManageSieve on, and the webmail offers filters and auto-reply"
 client caldav mail.example.org bob@example.org "$BOB_PASSWORD" >/dev/null
 pass "the same re-run turned calendars on: /.well-known/caldav on mail.example.org opens with bob's password"
-await_dns old.example.org 192.0.2.20
+await_dns old.example.org "$SIM_NET.20"
 client redirect https://www.example.org/anything https://example.net/welcome
 client redirect "https://old.example.org/a/b?c=1" "https://example.org/a/b?c=1"
 [ "$(sim exec -T outside grep -c '^redirect ' /opt/imapio/sites.conf)" = 2 ] || die "sites.conf does not hold both redirects"
@@ -638,7 +672,7 @@ pass "the re-run changed www.example.org's redirect to a page and added old.exam
 log "Running the upgraded install once more"
 outside_fingerprint() { sim exec -T outside sh -c "cd /opt/imapio && sha256sum $GENERATED webmail.before-identity.dump"; }
 outside_fingerprint >"$WORK/outside-before.sum"
-install outside 3 192.0.2.10
+install outside 3 "$SIM_NET.10"
 outside_fingerprint >"$WORK/outside-after.sum"
 diff "$WORK/outside-before.sum" "$WORK/outside-after.sum" || die "running the upgraded install again rewrote its files"
 BOB_TOKEN=$(client_at mail.example.org renew "$BOB_COOKIE")
@@ -737,28 +771,28 @@ moved docker run -d --name proxy --network host --restart unless-stopped \
 	-v /src/test/Caddyfile:/etc/caddy/Caddyfile:ro "$PROXY_IMAGE" >/dev/null
 # Its records before the move. The rollback puts them back.
 cp "$WORK/zones/example.net.records" "$WORK/zones/example.net.base"
-cat >"$WORK/zones/example.net.old" <<'EOF'
+cat >"$WORK/zones/example.net.old" <<EOF
 example.net. IN MX 10 mail.example.net.
 team.example.net. IN MX 10 mail.example.net.
 example.net. IN TXT "v=spf1 mx -all"
 team.example.net. IN TXT "v=spf1 mx -all"
-mail.example.net. IN A 192.0.2.30
-admin.example.net. IN A 192.0.2.30
-snappy.example.net. IN A 192.0.2.30
-oldmail.example.net. IN A 192.0.2.30
+mail.example.net. IN A $SIM_NET.30
+admin.example.net. IN A $SIM_NET.30
+snappy.example.net. IN A $SIM_NET.30
+oldmail.example.net. IN A $SIM_NET.30
 EOF
 moved_zone "$WORK/zones/example.net.old"
-await_dns snappy.example.net 192.0.2.30
+await_dns snappy.example.net "$SIM_NET.30"
 client fetch http://snappy.example.net/ | grep -qx 'existing site' || die "the proxy does not serve the site"
 pass "old server up: Stalwart with example.net and team.example.net, three mailboxes, an alias and a mover account; the proxy on 80 and 443 serves a webmail on loopback"
 
 log "Mail and contacts on Stalwart"
-client seed 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD"
-client seed 192.0.2.30 1143 none dave@example.net "$DAVE_PASSWORD"
-client seed 192.0.2.30 1143 none erin@team.example.net "$ERIN_PASSWORD"
+client seed "$SIM_NET.30" 1143 none carol@example.net "$CAROL_PASSWORD"
+client seed "$SIM_NET.30" 1143 none dave@example.net "$DAVE_PASSWORD"
+client seed "$SIM_NET.30" 1143 none erin@team.example.net "$ERIN_PASSWORD"
 old_client add-cards http://127.0.0.1:8080 carol@example.net "$CAROL_PASSWORD" 3
 client send mail.example.org bob@example.org "$BOB_PASSWORD" info@example.net "sim before $MOVE_STAMP"
-client find 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD" "sim before $MOVE_STAMP"
+client find "$SIM_NET.30" 1143 none carol@example.net "$CAROL_PASSWORD" "sim before $MOVE_STAMP"
 pass "each mailbox seeded with 11 messages in INBOX, Sent, Junk, Drafts and two folders of its own, with flags, keywords and dates; 3 cards in carol's address book; mail from outside to the alias info@example.net reached carol at Stalwart"
 
 log "Starting the webmail on its own on the moved server ($OLD_WEBMAIL_IMAGE), with the other two's mailboxes and Stalwart's"
@@ -768,7 +802,8 @@ moved docker run -d --name relay --network host --restart unless-stopped \
 	10143=mail.example.org:993 10465=mail.example.org:465 10144=mail.example.com:993 10466=mail.example.com:465 >/dev/null
 moved mkdir -p "$OLD/config/brands" "$OLD/keys"
 moved cp /src/test/old-webmail/compose.prod.yaml "$OLD/"
-moved cp /src/test/old-webmail/imapio.yaml "$OLD/config/"
+# Its servers' addresses are the simulated network's, filled in here.
+moved sh -c "sed 's/@SIM_NET@/$SIM_NET/g' /src/test/old-webmail/imapio.yaml >$OLD/config/imapio.yaml"
 moved cp /src/test/old-webmail/example-org.svg "$OLD/config/brands/"
 moved chown 65532:65532 "$OLD/keys"
 OLD_DB_PASSWORD=sim-$(date +%s)-db
@@ -802,9 +837,9 @@ old_client get-filters "$CAROL_OLD_TOKEN" >"$WORK/carol-filters.json"
 pass "old webmail up on its own: bob@example.org signed in, alice@example.com added with her stored password; carol@example.net signed in with her Stalwart password, which it stores, and saved a filter in Stalwart"
 
 # What the copy must reproduce, read just before the window.
-client snapshot 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD" >"$WORK/carol-before.json"
-client snapshot 192.0.2.30 1143 none dave@example.net "$DAVE_PASSWORD" >"$WORK/dave-before.json"
-client snapshot 192.0.2.30 1143 none erin@team.example.net "$ERIN_PASSWORD" >"$WORK/erin-before.json"
+client snapshot "$SIM_NET.30" 1143 none carol@example.net "$CAROL_PASSWORD" >"$WORK/carol-before.json"
+client snapshot "$SIM_NET.30" 1143 none dave@example.net "$DAVE_PASSWORD" >"$WORK/dave-before.json"
+client snapshot "$SIM_NET.30" 1143 none erin@team.example.net "$ERIN_PASSWORD" >"$WORK/erin-before.json"
 
 # --- The window ---
 
@@ -812,7 +847,7 @@ log "Window 1: inbound stopped; Stalwart keeps only IMAP, ManageSieve and its we
 WINDOW_START=$(date +%s)
 moved docker exec stalwart sh /stalwart.sh listeners window
 stalwart_restart
-client closed 192.0.2.30 25 465 993 4190 1143 1587 14190
+client closed "$SIM_NET.30" 25 465 993 4190 1143 1587 14190
 moved docker run --rm --network host -v /src/test/client.py:/client.py:ro -e CA_FILE=/work/ca.pem -v /work:/work \
 	"$SITE_IMAGE" python /client.py find 127.0.0.1 1143 none carol@example.net "$CAROL_PASSWORD" "sim before $MOVE_STAMP"
 pass "Stalwart restarted with its mail ports closed from outside; its IMAP answers on loopback"
@@ -828,7 +863,7 @@ old_stack stop backend
 old_fingerprint >"$WORK/old-before.sum"
 refused moved "--admin and --webmail-from don't go together" --domain example.net --webmail-from "$OLD" --admin bob@example.net
 moved sh -c '! test -e /opt/eigenpost' || die "a refused move wrote files"
-install moved 1 192.0.2.10 --domain example.net --webmail-from "$OLD" \
+install moved 1 "$SIM_NET.10" --domain example.net --webmail-from "$OLD" \
 	--forward snappy.example.net=http://127.0.0.1:8888 --redirect oldmail.example.net=https://mail.example.net/
 ! grep -q 'setup?code=' "$WORK/moved-1.log" || die "the move printed a setup link"
 grep -q '^Setup is finished' "$WORK/moved-1.log" || die "the move did not say setup is finished"
@@ -908,7 +943,7 @@ log "Window 9 and 10: the records of both domains published, Stalwart stopped"
 records "$WORK/moved-1.log" >"$WORK/zones/example.net.new"
 client_at admin.example.net records "$ADMIN_TOKEN" team.example.net >>"$WORK/zones/example.net.new"
 moved_zone "$WORK/zones/example.net.new"
-await_dns mta-sts.team.example.net 192.0.2.30
+await_dns mta-sts.team.example.net "$SIM_NET.30"
 moved docker update --restart no stalwart >/dev/null
 moved docker stop stalwart >/dev/null
 pass "records from the install and the admin app published; Stalwart stopped and kept from starting again"
@@ -957,7 +992,7 @@ moved docker start proxy >/dev/null
 old_stack up -d
 moved_zone "$WORK/zones/example.net.old"
 client smtp-deliver mail.example.net bob@example.org carol@example.net "sim rollback $MOVE_STAMP"
-client find 192.0.2.30 1143 none carol@example.net "$CAROL_PASSWORD" "sim rollback $MOVE_STAMP"
+client find "$SIM_NET.30" 1143 none carol@example.net "$CAROL_PASSWORD" "sim rollback $MOVE_STAMP"
 pass "rollback: mail delivered at Stalwart again $(($(date +%s) - ROLLBACK_START))s after the install was stopped"
 client fetch http://snappy.example.net/ | grep -qx 'existing site' || die "the proxy does not serve the site again"
 old_webmail_up
