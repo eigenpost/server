@@ -15,7 +15,6 @@ has no HTTPS of its own.
                                                         X-Forwarded-For
     client.py redirect URL LOCATION                     require a permanent redirect to LOCATION
     client.py add-mailbox TOKEN ADDRESS PASSWORD        add a mailbox through the admin API
-    client.py add-account TOKEN ADDRESS PASSWORD        add a further mailbox to the signed-in person
     client.py login-cookie EMAIL PASSWORD               sign in and print the session cookie's value
     client.py renew COOKIE                              require the session to still be signed in, as a
                                                         browser's is, and print a new access token
@@ -23,9 +22,6 @@ has no HTTPS of its own.
                                                         folders with its stored password, which stays ok
     client.py webmail-send TOKEN FROM TO SUBJECT        send through the webmail as the person's mailbox FROM
                                                         and require the copy in Sent
-    client.py brand EMAIL PASSWORD NAME                 sign in and require the session's brand to be NAME,
-                                                        with its logo served
-    client.py setup-done                                require setup to be over
     client.py mailboxes TOKEN DOMAIN                    print the domain's mailboxes
     client.py setup-refused                             require setup to be open and refuse without the code
     client.py setup CODE ADDRESS PASSWORD               give the code, choose the bundled server and create
@@ -59,30 +55,6 @@ has no HTTPS of its own.
 The move from another mail server (IMAP on PORT, with TLS "tls" or "none" for the old server's plain
 port):
 
-    client.py seed HOST PORT TLS USER PASSWORD          append known mail to several folders, Sent and Junk
-                                                        among them, with flags, keywords and dates
-    client.py snapshot HOST PORT TLS USER PASSWORD      print every non-empty folder (by special use, else
-                                                        by name) with each message's Message-ID, flags (but
-                                                        those MOX_FLAGS names) and internal date, as JSON
-    client.py find HOST PORT TLS USER PASSWORD SUBJECT  wait for the message in any folder
-    client.py smtp-deliver HOST FROM TO SUBJECT         deliver on port 25 as another mail server does
-    client.py add-cards URL USER PASSWORD N             put N cards in USER's address book over CardDAV at
-                                                        URL (the server's base, as http://127.0.0.1:8080)
-    client.py contacts TOKEN NAME...                    require each name in the person's contacts
-    client.py get-filters TOKEN                         print the filter rules as set-filters takes them
-    client.py same-filters TOKEN JSON                   require these filter rules (as get-filters prints
-                                                        them), their script the active one
-    client.py add-domain TOKEN DOMAIN                   add a domain through the admin API
-    client.py second-factor-optional TOKEN DOMAIN       let a domain's people sign in without a second
-                                                        factor, which a domain added now requires
-    client.py records TOKEN DOMAIN                      print the domain's DNS records from the admin API
-    client.py set-password TOKEN ADDRESS PASSWORD       set a mailbox's password through the admin API
-    client.py add-address TOKEN MAILBOX ADDRESS         give a mailbox another address through the admin API
-    client.py login-fails EMAIL PASSWORD                require the sign-in to fail
-    client.py import TOKEN REQUEST EXPECT               start an import through the admin API and wait for
-                                                        it; EXPECT maps each address to its password
-                                                        (kept or reset), its cards copied and, when given,
-                                                        the least number of its Sieve scripts copied
 """
 
 import base64
@@ -104,9 +76,11 @@ import urllib.request
 from http.cookiejar import CookieJar
 from email.message import EmailMessage
 from email.parser import BytesHeaderParser
-from email.utils import parseaddr
 
 WAIT_SECONDS = 240
+# How often a wait looks again. Each look is one connection or request, cheap next to the delivery or
+# start it waits for, so a short interval only ends the wait sooner.
+POLL_SECONDS = 1
 
 
 def context(cafile=None):
@@ -170,7 +144,7 @@ def cmd_fetch(args):
         except (urllib.error.URLError, OSError) as err:
             if time.time() > deadline:
                 fail(f"{url}: {err}")
-            time.sleep(2)
+            time.sleep(POLL_SECONDS)
     sys.stdout.write(body.decode())
 
 
@@ -191,7 +165,7 @@ def get_once(url):
         except OSError as err:
             if time.time() > deadline:
                 fail(f"{url}: {err}")
-            time.sleep(3)
+            time.sleep(POLL_SECONDS)
         finally:
             conn.close()
 
@@ -243,7 +217,7 @@ def cmd_wait_https(urls):
                 last = err
                 if time.time() > deadline:
                     fail(f"{url}: no valid certificate after {WAIT_SECONDS}s: {last}")
-                time.sleep(3)
+                time.sleep(POLL_SECONDS)
 
 
 def cmd_login(args):
@@ -314,14 +288,6 @@ def cmd_mailboxes(args):
         print(mailbox["address"])
 
 
-def cmd_add_account(args):
-    token, address, password = args
-    status, body = api("POST", "/api/v1/accounts", token, {"email": address, "password": password})
-    if status != 201:
-        fail(f"add account {address}: {status} {body}")
-    print(f"account added: {address}")
-
-
 def account_of(token, address):
     accounts = require("GET accounts", api("GET", "/api/v1/accounts", token), 200)["accounts"]
     for account in accounts:
@@ -350,34 +316,6 @@ def cmd_webmail_send(args):
     if body.get("accepted") != [to] or body.get("sentCopyError"):
         fail(f"send as {sender}: {body}")
     print(f"sent through the webmail as {sender}: {subject}")
-
-
-def cmd_brand(args):
-    email, password, name = args
-    status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
-    if status != 200 or not isinstance(body, dict) or body.get("status") != "ok":
-        fail(f"login {email}: {status} {body}")
-    # The session, as the app reads it at start, from the cookie the sign-in set.
-    session = require("GET session", api("GET", "/api/v1/auth/session"), 200)
-    brand = session.get("brand") or {}
-    if brand.get("name") != name:
-        fail(f"brand for {email}: {brand}, want name {name!r}")
-    logo = brand.get("logoUrl")
-    if not logo:
-        fail(f"brand {name!r} has no logo")
-    url = (os.environ.get("WEBMAIL_BASE") or f"https://{os.environ['WEBMAIL_HOST']}") + logo
-    with opener().open(url, timeout=30) as response:
-        kind = response.headers.get("Content-Type", "")
-        if response.status != 200 or "svg" not in kind:
-            fail(f"logo {logo}: {response.status} {kind}")
-    print(f"{email}: brand {name!r}, logo served ({kind})")
-
-
-def cmd_setup_done(args):
-    state = setup_state()
-    if state.get("needed") is not False:
-        fail(f"setup is still to do: {state}")
-    print(f"setup: not needed ({state.get('step')})")
 
 
 def require(what, got, status, error=None):
@@ -471,7 +409,7 @@ def send(host, user, password, to, subject):
         except (smtplib.SMTPException, OSError) as err:
             if time.time() > deadline:
                 fail(f"send from {user} via {host}: {err}")
-            time.sleep(3)
+            time.sleep(POLL_SECONDS)
     print(f"sent {subject!r} from {user} to {to}")
 
 
@@ -502,7 +440,7 @@ def cmd_count(args):
     while (subjects(host, user, password, "INBOX") or []).count(subject) < want:
         if time.time() > deadline:
             fail(f"fewer than {want} {subject!r} for {user} within {WAIT_SECONDS}s")
-        time.sleep(3)
+        time.sleep(POLL_SECONDS)
     time.sleep(seconds)
     got = (subjects(host, user, password, "INBOX") or []).count(subject)
     if got != want:
@@ -660,24 +598,29 @@ def cmd_filter_delivery(args):
     while filtered not in (subjects(host, user, password, folder) or []):
         if time.time() > deadline:
             fail(f"{filtered!r} did not reach {folder} within {WAIT_SECONDS}s")
-        time.sleep(3)
+        time.sleep(POLL_SECONDS)
     print(f"{user} has {filtered!r} in {folder}")
-    # The webmail watches the inbox over IMAP; a message there would show within seconds.
-    event = next_event(events, time.time() + 15, {"new"})
+    # The webmail watches the inbox with IMAP IDLE, which mox answers as a message is delivered, and
+    # batches what it hears for a third of a second: a message in the inbox would show within a second
+    # or two. The plain message below shows how long one takes; this waits several times that.
+    quiet = 6
+    event = next_event(events, time.time() + quiet, {"new"})
     if event is not None:
         fail(f"a new mail event for the inbox while the message was filed in {folder}: {event}")
     if filtered in (subjects(host, user, password, "INBOX") or []):
         fail(f"{filtered!r} is in the inbox too")
-    print(f"no new mail event for the inbox in 15s, and {filtered!r} is not in it")
+    print(f"no new mail event for the inbox in {quiet}s, and {filtered!r} is not in it")
 
     # The watch works: a message the filters don't touch raises one.
     send(sender_host, sender, sender_password, user, plain)
+    sent = time.time()
     event = next_event(events, time.time() + WAIT_SECONDS, {"new"})
     if event is None:
         fail(f"no new mail event for {plain!r} within {WAIT_SECONDS}s")
+    took = time.time() - sent
     if plain not in (subjects(host, user, password, "INBOX") or []):
         fail(f"{plain!r} is not in the inbox")
-    print(f"{plain!r} arrived in the inbox with a new mail event: {event[1]}")
+    print(f"{plain!r} arrived in the inbox with a new mail event {took:.1f}s after it was sent, its delivery included: {event[1]}")
 
 
 def cmd_expect(args):
@@ -701,7 +644,7 @@ def cmd_expect(args):
         if headers is None:
             if time.time() > deadline:
                 fail(f"{subject!r} did not reach {user} within {WAIT_SECONDS}s")
-            time.sleep(3)
+            time.sleep(POLL_SECONDS)
     print(f"{user} has {subject!r}")
     if not from_domain:
         return
@@ -727,15 +670,6 @@ def cmd_closed(args):
 
 
 # --- Moving in from another mail server ----------------------------------------------------------
-
-
-def imap_open(host, port, tls, user, password):
-    if tls == "tls":
-        imap = imaplib.IMAP4_SSL(host, int(port), ssl_context=context(), timeout=30)
-    else:
-        imap = imaplib.IMAP4(host, int(port), timeout=30)
-    imap.login(user, password)
-    return imap
 
 
 LIST_LINE = re.compile(rb'^\((?P<attrs>[^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (?P<name>.+)$')
@@ -767,252 +701,6 @@ def folders(imap):
     return out
 
 
-def quoted(name):
-    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-SEED = [
-    # folder (a special use, or a name), flags, internal date
-    ("INBOX", "\\Seen", "05-Jan-2026 09:15:00 +0000"),
-    ("INBOX", "\\Seen \\Flagged", "12-Feb-2026 14:30:00 +0000"),
-    ("INBOX", "\\Seen \\Answered $label1", "03-Mar-2026 08:00:00 +0000"),
-    ("INBOX", "", "20-Apr-2026 17:45:00 +0000"),
-    ("\\sent", "\\Seen", "06-Jan-2026 10:00:00 +0000"),
-    ("\\sent", "\\Seen", "21-Apr-2026 07:30:00 +0000"),
-    ("\\junk", "", "15-Mar-2026 23:59:00 +0000"),
-    ("\\drafts", "\\Draft \\Seen", "01-May-2026 12:00:00 +0000"),
-    ("Projects", "\\Seen", "10-Feb-2025 11:11:00 +0000"),
-    ("Projects", "\\Seen $label2", "11-Feb-2025 11:12:00 +0000"),
-    ("Projects/2026", "\\Flagged", "02-Jan-2026 06:00:00 +0000"),
-]
-
-
-def cmd_seed(args):
-    host, port, tls, user, password = args
-    with imap_open(host, port, tls, user, password) as imap:
-        for name in ("Projects", "Projects/2026"):
-            status, answer = imap.create(quoted(name))
-            if status != "OK":
-                fail(f"CREATE {name}: {answer}")
-        by_use = {use: name for name, use in folders(imap) if use}
-        for n, (folder, flags, date) in enumerate(SEED):
-            name = by_use.get(folder, folder)
-            message = EmailMessage()
-            message["From"] = user
-            message["To"] = "bob@example.org"
-            message["Subject"] = f"seed {n} in {name}"
-            message["Date"] = date
-            message["Message-ID"] = f"<seed-{n}.{user.replace('@', '.')}@example.net>"
-            message.set_content(f"Seed message {n} for {user}.\n")
-            status, answer = imap.append(quoted(name), f"({flags})", f'"{date}"', message.as_bytes())
-            if status != "OK":
-                fail(f"APPEND to {name}: {answer}")
-    print(f"{user}: {len(SEED)} messages in INBOX, Sent, Junk, Drafts, Projects and Projects/2026")
-
-
-# Flags a snapshot leaves out: \Recent, which belongs to a session, and the junk filter's training flags,
-# which the install's mox sets itself on every message by the folder it is in (AutomaticJunkFlags).
-MOX_FLAGS = {"\\recent", "$junk", "$notjunk"}
-
-
-def cmd_snapshot(args):
-    host, port, tls, user, password = args
-    out = {}
-    with imap_open(host, port, tls, user, password) as imap:
-        for name, use in folders(imap):
-            status, data = imap.select(quoted(name), readonly=True)
-            if status != "OK":
-                fail(f"SELECT {name}: {data}")
-            if int(data[0]) == 0:
-                continue
-            _, lines = imap.fetch("1:*", "(FLAGS INTERNALDATE)")
-            seen = {}
-            for line in lines:
-                flags = re.search(rb"FLAGS \(([^)]*)\)", line)
-                date = re.search(rb'INTERNALDATE "([^"]+)"', line)
-                if not flags or not date:
-                    fail(f"FETCH line: {line!r}")
-                when = time.mktime(imaplib.Internaldate2tuple(b'INTERNALDATE "' + date.group(1) + b'"'))
-                kept = sorted(f for f in flags.group(1).decode().split() if f.lower() not in MOX_FLAGS)
-                seen[int(line.split()[0])] = [kept, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))]
-            _, parts = imap.fetch("1:*", "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM AUTO-SUBMITTED)])")
-            messages = []
-            for part in parts:
-                if not isinstance(part, tuple):
-                    continue
-                num = int(part[0].split()[0])
-                header = BytesHeaderParser().parsebytes(part[1])
-                # mox's own security alerts (a changed password, a new sign-in), which no one moved.
-                sender = parseaddr(str(header.get("From", "")))[0]
-                if sender == "Eigenpost" and header.get("Auto-Submitted") == "auto-generated":
-                    continue
-                messages.append([str(header.get("Message-ID", "")).strip()] + seen[num])
-            if messages:
-                out[use or ("INBOX" if name.upper() == "INBOX" else name)] = sorted(messages)
-    print(json.dumps(out, indent=1, sort_keys=True))
-
-
-def cmd_find(args):
-    host, port, tls, user, password, subject = args
-    deadline = time.time() + WAIT_SECONDS
-    while True:
-        try:
-            with imap_open(host, port, tls, user, password) as imap:
-                for name, _ in folders(imap):
-                    imap.select(quoted(name), readonly=True)
-                    _, found = imap.search(None, "SUBJECT", f'"{subject}"')
-                    if found[0].split():
-                        print(f"{user} has {subject!r} in {name}")
-                        return
-        except (imaplib.IMAP4.error, OSError) as err:
-            if time.time() > deadline:
-                fail(f"IMAP {user}@{host}:{port}: {err}")
-        if time.time() > deadline:
-            fail(f"{subject!r} did not reach {user} within {WAIT_SECONDS}s")
-        time.sleep(3)
-
-
-def cmd_smtp_deliver(args):
-    host, sender, to, subject = args
-    message = EmailMessage()
-    message["From"] = sender
-    message["To"] = to
-    message["Subject"] = subject
-    message.set_content(f"{subject}\n")
-    deadline = time.time() + WAIT_SECONDS
-    while True:
-        try:
-            with smtplib.SMTP(host, 25, local_hostname="mail.example.org", timeout=30) as smtp:
-                smtp.send_message(message)
-            break
-        except (smtplib.SMTPException, OSError) as err:
-            if time.time() > deadline:
-                fail(f"deliver to {to} at {host}:25: {err}")
-            time.sleep(3)
-    print(f"delivered {subject!r} to {to} at {host}:25")
-
-
-def cmd_add_cards(args):
-    base, user, password, count = args
-    auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
-    book = f"{base}/dav/card/{urllib.parse.quote(user)}/default"
-    for n in range(1, int(count) + 1):
-        card = (f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:sim-card-{n}\r\nFN:Sim Contact {n}\r\n"
-                f"EMAIL:contact{n}@example.org\r\nEND:VCARD\r\n").encode()
-        request = urllib.request.Request(f"{book}/sim-card-{n}.vcf", data=card, method="PUT")
-        request.add_header("Content-Type", "text/vcard")
-        request.add_header("Authorization", auth)
-        with urllib.request.urlopen(request, timeout=30) as response:
-            if response.status not in (201, 204):
-                fail(f"PUT card {n}: {response.status}")
-    print(f"{user}: {count} cards in the address book at {book}/")
-
-
-def cmd_contacts(args):
-    token, names = args[0], args[1:]
-    body = require("GET contacts", api("GET", "/api/v1/contacts", token), 200)
-    have = sorted(c["name"] for c in body["contacts"])
-    missing = [n for n in names if n not in have]
-    if missing:
-        fail(f"contacts {missing} missing from {have}")
-    print(f"contacts: {have}")
-
-
-def filters_of(token):
-    return require("GET filters", api("GET", f"/api/v1/accounts/{account_id(token)}/filters", token), 200)
-
-
-def cmd_get_filters(args):
-    (token,) = args
-    print(json.dumps({"rules": filters_of(token)["rules"]}))
-
-
-def cmd_same_filters(args):
-    token, rules = args
-    want = json.loads(rules)["rules"]
-    body = filters_of(token)
-    if body["rules"] != want:
-        fail(f"filter rules: {body['rules']}, want {want}")
-    if not body.get("active"):
-        fail(f"filters not active: {body}")
-    print(f"filters there and active: {[rule['name'] for rule in body['rules']]}")
-
-
-def cmd_add_domain(args):
-    token, domain = args
-    body = require(f"add domain {domain}", api("POST", "/api/v1/admin/domains", token, {"domain": domain}), 201)
-    print(f"domain added: {body['domain']}")
-
-
-def cmd_second_factor_optional(args):
-    token, domain = args
-    require(f"second factor of {domain}",
-            api("PUT", f"/api/v1/admin/domains/{domain}/second-factor", token, {"required": False}), 204)
-    print(f"{domain}: second factor optional")
-
-
-def cmd_records(args):
-    token, domain = args
-    body = require(f"records of {domain}", api("GET", f"/api/v1/admin/domains/{domain}/records", token), 200)
-    for record in body["records"]:
-        print(record)
-
-
-def cmd_set_password(args):
-    token, address, password = args
-    require(f"set {address}'s password",
-            api("POST", f"/api/v1/admin/mailboxes/{address}/password", token, {"password": password}), 204)
-    print(f"{address}: password set")
-
-
-def cmd_add_address(args):
-    token, mailbox, address = args
-    require(f"add {address} to {mailbox}",
-            api("POST", f"/api/v1/admin/mailboxes/{mailbox}/addresses", token, {"address": address}), 201)
-    print(f"{mailbox}: also {address}")
-
-
-def cmd_login_fails(args):
-    email, password = args
-    status, body = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
-    if status == 200:
-        fail(f"login {email} at {os.environ['WEBMAIL_HOST']} succeeded")
-    print(f"{email} refused at {os.environ['WEBMAIL_HOST']}: {status} {body}")
-
-
-def cmd_import(args):
-    token, request, expect = args
-    expect = json.loads(expect)
-    job = require("POST import", api("POST", "/api/v1/admin/import", token, json.loads(request)), 202)
-    deadline = time.time() + 2 * WAIT_SECONDS
-    while job["state"] == "running":
-        if time.time() > deadline:
-            fail(f"the import did not finish within {2 * WAIT_SECONDS}s: {job}")
-        time.sleep(2)
-        job = require("GET import", api("GET", f"/api/v1/admin/import/{job['id']}", token), 200)
-    if job["state"] != "finished":
-        fail(f"import {job['state']}: {job}")
-    for mailbox in job["mailboxes"]:
-        address = mailbox["address"]
-        want = expect[address]
-        if mailbox["state"] != "done" or mailbox["error"] is not None:
-            fail(f"{address}: {mailbox}")
-        if mailbox["messages"] == 0 or mailbox["copied"] + mailbox["skipped"] != mailbox["messages"]:
-            fail(f"{address}: not every message copied: {mailbox}")
-        if mailbox["password"] != want["password"] or mailbox["contacts"] != want["contacts"]:
-            fail(f"{address}: want {want}, got {mailbox}")
-        if "filters" in want and (mailbox["filters"] is None or mailbox["filters"] < want["filters"]
-                                  or mailbox["filtersRefused"]):
-            fail(f"{address}: want at least {want['filters']} filter scripts, got {mailbox}")
-        print(f"{address}: {mailbox['copied']} of {mailbox['messages']} messages copied from "
-              f"{mailbox['folders']} folders, {mailbox['contacts']} cards, {mailbox['filters']} filter scripts, "
-              f"password {mailbox['password']}")
-    reset = sorted(a for a, w in expect.items() if w["password"] == "reset")
-    if sorted(job["resetPasswords"]) != reset:
-        fail(f"listed for reset: {job['resetPasswords']}, want {reset}")
-    print(f"listed for reset: {job['resetPasswords']}")
-
-
 COMMANDS = {
     "fetch": cmd_fetch,
     "wait-https": cmd_wait_https,
@@ -1023,13 +711,10 @@ COMMANDS = {
     "redirect": cmd_redirect,
     "add-mailbox": cmd_add_mailbox,
     "mailboxes": cmd_mailboxes,
-    "add-account": cmd_add_account,
     "login-cookie": cmd_login_cookie,
     "renew": cmd_renew,
     "account-opens": cmd_account_opens,
     "webmail-send": cmd_webmail_send,
-    "brand": cmd_brand,
-    "setup-done": cmd_setup_done,
     "setup-refused": cmd_setup_refused,
     "setup": cmd_setup,
     "setup-step": cmd_setup_step,
@@ -1046,21 +731,6 @@ COMMANDS = {
     "filters-available": cmd_filters_available,
     "filter-delivery": cmd_filter_delivery,
     "count": cmd_count,
-    "seed": cmd_seed,
-    "snapshot": cmd_snapshot,
-    "find": cmd_find,
-    "smtp-deliver": cmd_smtp_deliver,
-    "add-cards": cmd_add_cards,
-    "contacts": cmd_contacts,
-    "get-filters": cmd_get_filters,
-    "same-filters": cmd_same_filters,
-    "add-domain": cmd_add_domain,
-    "second-factor-optional": cmd_second_factor_optional,
-    "records": cmd_records,
-    "set-password": cmd_set_password,
-    "add-address": cmd_add_address,
-    "login-fails": cmd_login_fails,
-    "import": cmd_import,
 }
 
 if __name__ == "__main__":

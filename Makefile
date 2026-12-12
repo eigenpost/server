@@ -17,7 +17,7 @@ test-pinned:
 	PINNED=1 test/run.sh
 
 lint:
-	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) -s sh install.sh test/run.sh test/stalwart.sh
+	docker run --rm -v "$(CURDIR):/mnt:ro" -w /mnt $(SHELLCHECK_IMAGE) -s sh install.sh test/run.sh test/rollback.sh
 
 webmail-image:
 	docker build -f $(WEBMAIL_SRC)/docker/backend.Dockerfile -t $(WEBMAIL_IMAGE) $(WEBMAIL_SRC)

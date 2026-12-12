@@ -1,4 +1,4 @@
-# The simulated internet: a DNS server, a certificate authority, three fresh servers and a mail client,
+# The simulated internet: a DNS server, a certificate authority, two fresh servers and a mail client,
 # alone on a private network. Nothing here reaches the real internet once the images are present.
 # test/run.sh drives it; the folder in SIM_WORK (test/work/<project>) holds what it generates and is
 # shared with the containers.
@@ -69,15 +69,6 @@ services:
     networks:
       sim:
         ipv4_address: ${SIM_NET:-203.0.113}.20
-
-  # A server already running the webmail on its own, from before the rename to Eigenpost, with the
-  # mailboxes of the other two, which moves into a new install of example.net with --webmail-from.
-  moved:
-    <<: *server
-    hostname: moved
-    networks:
-      sim:
-        ipv4_address: ${SIM_NET:-203.0.113}.30
 
   # A person's mail program and browser, out on the network.
   client:
