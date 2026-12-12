@@ -454,7 +454,7 @@ client setup-refused
 ADMIN_PASSWORD=sim-$(date +%s)-admin
 TOKEN=$(client setup "$SETUP_CODE" admin@example.com "$ADMIN_PASSWORD")
 client setup-step signin
-client put-setting "$TOKEN" signIn '{"allow": ["example.com"], "block": []}'
+client put-setting "$TOKEN" access '{"rules": [{"match": "example.com", "signIn": true, "addAccount": true}, {"match": "*", "signIn": false, "addAccount": false}], "blocklist": []}'
 client setup-step hosts
 client put-setting "$TOKEN" adminHosts '{"hosts": ["admin.example.com", "manage.example.net"]}'
 client setup-step "done"

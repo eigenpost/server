@@ -16,9 +16,8 @@ import (
 	"time"
 )
 
-// The webmail's session cookie, whose name is from before the rename to Eigenpost; it changes when the
-// webmail renames it.
-const sessionCookie = "imapio_session"
+// The webmail's session cookie.
+const sessionCookie = "eigenpost_session"
 
 // apiClient keeps cookies across the calls of one command, as a browser does: setup's code cookie.
 var apiClient *http.Client
