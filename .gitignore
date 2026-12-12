@@ -1,5 +1,5 @@
 # What test/run.sh generates; it removes it after each run.
 test/work/
 
-# Python byte code left by running test/client.py.
-__pycache__/
+# What go build leaves in test/client.
+/test/client/client

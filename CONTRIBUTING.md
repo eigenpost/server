@@ -5,7 +5,7 @@ How the installer is tested and released. Why it is built the way it is: [docs/d
 ## Test
 
 `make test` runs the install end to end on a simulated internet in containers, then tears it down. The
-simulation has a DNS server, Let's Encrypt's test CA (Pebble), a mail client, and two fresh servers:
+simulation has a DNS server, Let's Encrypt's test CA (Pebble), a mail client (`test/client`, a small Go program the test builds), and two fresh servers:
 `example.com`, the install under test, and `example.org`, someone else's mail server, installed
 unattended with `--admin`.
 

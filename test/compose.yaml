@@ -70,16 +70,17 @@ services:
       sim:
         ipv4_address: ${SIM_NET:-203.0.113}.20
 
-  # A person's mail program and browser, out on the network.
+  # A person's mail program and browser, out on the network. run.sh also loads its image into the
+  # servers, which have no internet, to run the web site that was there before the install.
   client:
-    image: python:3.12.7-alpine3.20
+    build: ./client
+    image: eigenpost-test-client:local
     profiles: [tools]
     environment:
       CA_FILE: /work/ca.pem
       WEBMAIL_HOST: mail.example.com
     volumes:
-      - ./client.py:/client.py:ro
       - ${SIM_WORK:-./work/eigenpost-sim}:/work
       - ${SIM_WORK:-./work/eigenpost-sim}/resolv.conf:/etc/resolv.conf:ro
-    entrypoint: ["python", "/client.py"]
+    entrypoint: ["/client"]
     networks: [sim]
